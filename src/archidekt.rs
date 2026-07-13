@@ -1,0 +1,706 @@
+#![allow(dead_code)]
+
+use serde::Deserialize;
+use std::fmt;
+
+#[derive(Deserialize)]
+struct Delta {
+    #[serde(default)]
+    ops: Vec<DeltaOp>,
+}
+
+#[derive(Deserialize)]
+struct DeltaOp {
+    insert: DeltaInsert,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum DeltaInsert {
+    Text(String),
+    Embed(DeltaEmbed),
+}
+
+#[derive(Deserialize)]
+struct DeltaEmbed {
+    image: Option<String>,
+    video: Option<String>,
+    formula: Option<String>,
+}
+
+#[derive(Debug)]
+pub struct DeltaText(String);
+
+impl<'de> Deserialize<'de> for DeltaText {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        let Ok(delta) = serde_json::from_str::<Delta>(&raw) else {
+            return Ok(DeltaText(raw));
+        };
+        let text = delta
+            .ops
+            .into_iter()
+            .filter_map(|op| match op.insert {
+                DeltaInsert::Text(s) => Some(s),
+                _ => None,
+            })
+            .collect::<String>();
+        Ok(DeltaText(text.trim().to_owned()))
+    }
+}
+
+impl fmt::Display for DeltaText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+const BASE_URL: &str = "https://archidekt.com/api/decks/v3/";
+
+// ── Enums ───────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeckFormat {
+    Standard,
+    Modern,
+    Legacy,
+    Vintage,
+    Commander,
+    Historic,
+    Other(u32),
+}
+
+impl DeckFormat {
+    pub fn id(self) -> u32 {
+        match self {
+            Self::Standard => 1,
+            Self::Modern => 2,
+            Self::Legacy => 3,
+            Self::Vintage => 4,
+            Self::Commander => 5,
+            Self::Historic => 16,
+            Self::Other(id) => id,
+        }
+    }
+
+    pub fn from_id(id: u32) -> Self {
+        match id {
+            1 => Self::Standard,
+            2 => Self::Modern,
+            3 => Self::Legacy,
+            4 => Self::Vintage,
+            5 => Self::Commander,
+            16 => Self::Historic,
+            other => Self::Other(other),
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_lowercase().as_str() {
+            "standard" => Some(Self::Standard),
+            "modern" => Some(Self::Modern),
+            "legacy" => Some(Self::Legacy),
+            "vintage" => Some(Self::Vintage),
+            "commander" | "edh" => Some(Self::Commander),
+            "historic" => Some(Self::Historic),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for DeckFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Standard => write!(f, "Standard"),
+            Self::Modern => write!(f, "Modern"),
+            Self::Legacy => write!(f, "Legacy"),
+            Self::Vintage => write!(f, "Vintage"),
+            Self::Commander => write!(f, "Commander"),
+            Self::Historic => write!(f, "Historic"),
+            Self::Other(id) => write!(f, "Format({id})"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DeckFormat {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let id = u32::deserialize(deserializer)?;
+        Ok(Self::from_id(id))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrderBy {
+    CreatedAt,
+    UpdatedAt,
+    Name,
+    Size,
+    ViewCount,
+}
+
+impl OrderBy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CreatedAt => "createdAt",
+            Self::UpdatedAt => "updatedAt",
+            Self::Name => "name",
+            Self::Size => "size",
+            Self::ViewCount => "viewCount",
+        }
+    }
+}
+
+impl fmt::Display for OrderBy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EdhBracket {
+    Low,
+    Mid,
+    High,
+    Max,
+    CeHp,
+}
+
+impl EdhBracket {
+    pub fn id(self) -> u32 {
+        match self {
+            Self::Low => 1,
+            Self::Mid => 2,
+            Self::High => 3,
+            Self::Max => 4,
+            Self::CeHp => 5,
+        }
+    }
+
+    pub fn from_id(id: u32) -> Option<Self> {
+        match id {
+            1 => Some(Self::Low),
+            2 => Some(Self::Mid),
+            3 => Some(Self::High),
+            4 => Some(Self::Max),
+            5 => Some(Self::CeHp),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for EdhBracket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Low => write!(f, "Low (1)"),
+            Self::Mid => write!(f, "Mid (2)"),
+            Self::High => write!(f, "High (3)"),
+            Self::Max => write!(f, "Max (4)"),
+            Self::CeHp => write!(f, "cEDH (5)"),
+        }
+    }
+}
+
+// ── List-response types (find_decks) ────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct Owner {
+    pub id: u64,
+    pub username: String,
+    pub avatar: String,
+    #[serde(default)]
+    pub moderator: bool,
+    #[serde(rename = "pledgeLevel")]
+    pub pledge_level: Option<u32>,
+    #[serde(default)]
+    pub roles: Vec<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Colors {
+    #[serde(rename = "W")]
+    pub w: u32,
+    #[serde(rename = "U")]
+    pub u: u32,
+    #[serde(rename = "B")]
+    pub b: u32,
+    #[serde(rename = "R")]
+    pub r: u32,
+    #[serde(rename = "G")]
+    pub g: u32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Tag {
+    pub id: u64,
+    pub tag: u64,
+    pub deck: u64,
+    pub name: String,
+    pub position: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Deck {
+    pub id: i64,
+    pub name: String,
+    pub size: u32,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "deckFormat")]
+    pub deck_format: DeckFormat,
+    #[serde(rename = "edhBracket")]
+    pub edh_bracket: Option<u32>,
+    #[serde(default)]
+    pub featured: String,
+    #[serde(rename = "customFeatured", default)]
+    pub custom_featured: String,
+    #[serde(rename = "viewCount", default)]
+    pub view_count: u32,
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default)]
+    pub unlisted: bool,
+    #[serde(default)]
+    pub theorycrafted: bool,
+    pub game: Option<u32>,
+    #[serde(default)]
+    pub tags: Vec<Tag>,
+    #[serde(rename = "parentFolderId")]
+    pub parent_folder_id: Option<u64>,
+    #[serde(rename = "parentFolderName")]
+    pub parent_folder_name: Option<String>,
+    #[serde(rename = "parentFolderCreatedAt")]
+    pub parent_folder_created_at: Option<String>,
+    #[serde(rename = "hasPrimer", default)]
+    pub has_primer: bool,
+    pub description: Option<String>,
+    pub owner: Owner,
+    pub colors: Colors,
+    #[serde(rename = "cardPackage")]
+    pub card_package: Option<String>,
+    pub contest: Option<String>,
+}
+
+impl fmt::Display for Deck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "#{} {} [{}] size={} views={} by {}",
+            self.id, self.name, self.deck_format, self.size, self.view_count, self.owner.username,
+        )
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeckListResponse {
+    pub count: i64,
+    pub next: Option<String>,
+    pub results: Vec<Deck>,
+}
+
+// ── Single-deck response types (fetch_deck) ─────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct DeckDetail {
+    pub id: i64,
+    pub name: String,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+    #[serde(rename = "deckFormat")]
+    pub deck_format: DeckFormat,
+    #[serde(rename = "edhBracket")]
+    pub edh_bracket: Option<u32>,
+    pub game: Option<u32>,
+    pub description: DeltaText,
+    #[serde(rename = "viewCount")]
+    pub view_count: i64,
+    pub featured: String,
+    #[serde(rename = "customFeatured")]
+    pub custom_featured: String,
+    #[serde(rename = "hasPrimer")]
+    pub has_primer: bool,
+    #[serde(default)]
+    pub private: bool,
+    #[serde(default)]
+    pub unlisted: bool,
+    #[serde(default)]
+    pub theorycrafted: bool,
+    pub points: i64,
+    #[serde(rename = "userInput")]
+    pub user_input: i64,
+    pub owner: DeckOwner,
+    #[serde(rename = "commentRoot")]
+    pub comment_root: i64,
+    pub editors: Option<serde_json::Value>,
+    #[serde(rename = "parentFolder")]
+    pub parent_folder: i64,
+    #[serde(default)]
+    pub bookmarked: bool,
+    #[serde(default)]
+    pub categories: Vec<Category>,
+    #[serde(rename = "deckTags", default)]
+    pub deck_tags: Vec<serde_json::Value>,
+    #[serde(rename = "playgroupDeckUrl")]
+    pub playgroup_deck_url: Option<String>,
+    #[serde(rename = "cardPackage")]
+    pub card_package: Option<serde_json::Value>,
+    #[serde(default)]
+    pub cards: Vec<DeckCard>,
+    #[serde(rename = "customCards", default)]
+    pub custom_cards: Vec<serde_json::Value>,
+    #[serde(rename = "intentionallySkippedCardData", default)]
+    pub intentionally_skipped_card_data: bool,
+}
+
+impl fmt::Display for DeckDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let desc = &self.description.0;
+        let short = if desc.len() > 80 {
+            format!("{}...", &desc[..80])
+        } else {
+            desc.clone()
+        };
+        write!(
+            f,
+            "#{} {} [{}] cards={} views={} by {}\n   {short}",
+            self.id,
+            self.name,
+            self.deck_format,
+            self.cards.len(),
+            self.view_count,
+            self.owner.username,
+        )
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeckOwner {
+    pub id: i64,
+    pub username: String,
+    pub avatar: String,
+    pub frame: Option<String>,
+    #[serde(rename = "ckAffiliate", default)]
+    pub ck_affiliate: String,
+    #[serde(rename = "tcgAffiliate", default)]
+    pub tcg_affiliate: String,
+    #[serde(rename = "referrerEnum")]
+    pub referrer_enum: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Category {
+    pub id: i64,
+    pub name: String,
+    #[serde(rename = "isPremier")]
+    pub is_premier: bool,
+    #[serde(rename = "includedInDeck")]
+    pub included_in_deck: bool,
+    #[serde(rename = "includedInPrice")]
+    pub included_in_price: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeckCard {
+    pub id: i64,
+    #[serde(default)]
+    pub categories: Option<Vec<String>>,
+    pub companion: Option<bool>,
+    #[serde(rename = "flippedDefault")]
+    pub flipped_default: Option<bool>,
+    pub label: String,
+    pub modifier: String,
+    pub quantity: i32,
+    #[serde(rename = "customCmc")]
+    pub custom_cmc: Option<f64>,
+    #[serde(rename = "removedCategories")]
+    pub removed_categories: Option<Vec<String>>,
+    #[serde(rename = "createdAt")]
+    pub created_at: String,
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+    #[serde(rename = "deletedAt")]
+    pub deleted_at: Option<String>,
+    pub notes: Option<String>,
+    pub card: Card,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Card {
+    pub id: i64,
+    pub artist: String,
+    #[serde(rename = "tcgProductId")]
+    pub tcg_product_id: i64,
+    #[serde(rename = "ckFoilId")]
+    pub ck_foil_id: Option<i64>,
+    #[serde(rename = "ckNormalId")]
+    pub ck_normal_id: Option<i64>,
+    #[serde(rename = "cmEd")]
+    pub cm_ed: Option<String>,
+    #[serde(rename = "scgSku")]
+    pub scg_sku: Option<String>,
+    #[serde(rename = "scgFoilSku")]
+    pub scg_foil_sku: Option<String>,
+    #[serde(rename = "cardTraderSku")]
+    pub card_trader_sku: Option<String>,
+    #[serde(rename = "collectorNumber")]
+    pub collector_number: String,
+    pub multiverseid: i64,
+    #[serde(rename = "mtgoFoilId")]
+    pub mtgo_foil_id: i64,
+    #[serde(rename = "mtgoNormalId")]
+    pub mtgo_normal_id: i64,
+    pub uid: String,
+    #[serde(rename = "displayName")]
+    pub display_name: Option<String>,
+    #[serde(rename = "releasedAt")]
+    pub released_at: Option<String>,
+    #[serde(rename = "contentWarning")]
+    pub content_warning: bool,
+    pub edition: Edition,
+    #[serde(default)]
+    pub flavor: String,
+    #[serde(default)]
+    pub games: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(rename = "scryfallImageHash", default)]
+    pub scryfall_image_hash: Option<String>,
+    #[serde(rename = "oracleCard")]
+    pub oracle_card: OracleCard,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Edition {
+    #[serde(rename = "editioncode")]
+    pub code: String,
+    #[serde(rename = "editionname")]
+    pub name: String,
+    #[serde(rename = "editiondate")]
+    pub date: String,
+    #[serde(rename = "editiontype")]
+    pub edition_type: String,
+    #[serde(rename = "mtgoCode")]
+    pub mtgo_code: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OracleCard {
+    pub id: i64,
+    pub cmc: f64,
+    #[serde(rename = "colorIdentity", default)]
+    pub color_identity: Vec<String>,
+    #[serde(default)]
+    pub colors: Vec<String>,
+    #[serde(rename = "edhrecRank")]
+    pub edhrec_rank: Option<i64>,
+    #[serde(default)]
+    pub faces: Vec<serde_json::Value>,
+    pub layout: String,
+    pub uid: String,
+    pub legalities: Legalities,
+    #[serde(rename = "manaCost", default)]
+    pub mana_cost: String,
+    #[serde(rename = "manaProduction", default)]
+    pub mana_production: ManaProduction,
+    pub name: String,
+    #[serde(default)]
+    pub power: String,
+    pub salt: Option<f64>,
+    #[serde(rename = "subTypes", default)]
+    pub sub_types: Vec<String>,
+    #[serde(rename = "superTypes", default)]
+    pub super_types: Vec<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub tokens: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub toughness: String,
+    #[serde(default)]
+    pub types: Vec<String>,
+    pub loyalty: Option<String>,
+    #[serde(rename = "canlanderPoints")]
+    pub canlander_points: Option<i64>,
+    #[serde(rename = "isPDHCommander")]
+    pub is_pdh_commander: bool,
+    #[serde(rename = "defaultCategory")]
+    pub default_category: Option<String>,
+    #[serde(rename = "gameChanger")]
+    pub game_changer: bool,
+    #[serde(rename = "extraTurns")]
+    pub extra_turns: bool,
+    pub tutor: bool,
+    #[serde(rename = "massLandDenial")]
+    pub mass_land_denial: bool,
+    #[serde(rename = "twoCardComboSingelton")]
+    pub two_card_combo_singelton: bool,
+    #[serde(rename = "twoCardComboIds", default)]
+    pub two_card_combo_ids: Vec<serde_json::Value>,
+    #[serde(rename = "atomicCombos", default)]
+    pub atomic_combos: Vec<serde_json::Value>,
+    #[serde(rename = "potentialCombos", default)]
+    pub potential_combos: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub lang: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Legalities {
+    #[serde(default)]
+    pub alchemy: String,
+    #[serde(default)]
+    pub legacy: String,
+    #[serde(rename = "oldschool", default)]
+    pub old_school: String,
+    #[serde(default)]
+    pub modern: String,
+    #[serde(default)]
+    pub vintage: String,
+    #[serde(default)]
+    pub oathbreaker: String,
+    #[serde(rename = "1v1", default)]
+    pub v1v1: String,
+    #[serde(rename = "historicbrawl", default)]
+    pub historic_brawl: String,
+    #[serde(rename = "competitivebrawl", default)]
+    pub competitive_brawl: String,
+    #[serde(default)]
+    pub premodern: String,
+    #[serde(default)]
+    pub historic: String,
+    #[serde(default)]
+    pub commander: String,
+    #[serde(rename = "paupercommander", default)]
+    pub pauper_commander: String,
+    #[serde(default)]
+    pub gladiator: String,
+    pub explorer: Option<String>,
+    #[serde(default)]
+    pub brawl: String,
+    #[serde(default)]
+    pub penny: String,
+    #[serde(default)]
+    pub pioneer: String,
+    #[serde(default)]
+    pub duel: String,
+    #[serde(default)]
+    pub pauper: String,
+    #[serde(default)]
+    pub standard: String,
+    #[serde(default)]
+    pub future: String,
+    #[serde(default)]
+    pub predh: String,
+    #[serde(default)]
+    pub timeless: String,
+    #[serde(default)]
+    pub canlander: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct ManaProduction {
+    #[serde(rename = "W")]
+    pub w: Option<i32>,
+    #[serde(rename = "U")]
+    pub u: Option<i32>,
+    #[serde(rename = "B")]
+    pub b: Option<i32>,
+    #[serde(rename = "R")]
+    pub r: Option<i32>,
+    #[serde(rename = "G")]
+    pub g: Option<i32>,
+    #[serde(rename = "C")]
+    pub c: Option<i32>,
+}
+
+// ── API client ──────────────────────────────────────────────────────
+
+pub struct DeckQuery {
+    pub card_name: Option<String>,
+    pub format: Option<DeckFormat>,
+    pub order_by: Option<OrderBy>,
+    pub limit: Option<u32>,
+}
+
+impl Default for DeckQuery {
+    fn default() -> Self {
+        Self {
+            card_name: None,
+            format: None,
+            order_by: None,
+            limit: None,
+        }
+    }
+}
+
+pub struct ArchidektAPI;
+
+impl ArchidektAPI {
+    pub fn find_decks(query: &DeckQuery) -> Result<Vec<Deck>, Box<dyn std::error::Error>> {
+        let agent = ureq::Agent::new_with_defaults();
+        let mut url = BASE_URL.to_owned();
+        let mut decks = Vec::new();
+        let limit = query.limit.unwrap_or(u32::MAX) as usize;
+
+        loop {
+            let mut request = agent.get(&*url);
+            if decks.is_empty() {
+                if let Some(ref name) = query.card_name {
+                    request = request.query("cardName", name);
+                }
+                if let Some(fmt) = query.format {
+                    request = request.query("deckFormat", &fmt.id().to_string());
+                }
+                if let Some(order) = query.order_by {
+                    request = request.query("orderBy", order.as_str());
+                }
+            }
+
+            let body = request
+                .header("Accept", "application/json")
+                .call()?
+                .body_mut()
+                .read_to_string()?;
+
+            let page: DeckListResponse = serde_json::from_str(&body)?;
+            let remaining = limit - decks.len();
+            if remaining == 0 || page.results.is_empty() {
+                break;
+            }
+            decks.extend(page.results.into_iter().take(remaining));
+
+            match page.next {
+                Some(next_url) if decks.len() < limit => url = next_url,
+                _ => break,
+            }
+        }
+
+        Ok(decks)
+    }
+
+    pub fn fetch_deck(id: i64) -> Result<DeckDetail, Box<dyn std::error::Error>> {
+        let url = format!("https://archidekt.com/api/decks/{id}/");
+        let agent = ureq::Agent::new_with_defaults();
+
+        let body = agent
+            .get(&url)
+            .header("Accept", "application/json")
+            .call()?
+            .body_mut()
+            .read_to_string()?;
+
+        let deck: DeckDetail = serde_json::from_str(&body)?;
+        Ok(deck)
+    }
+}

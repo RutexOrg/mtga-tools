@@ -1,0 +1,18 @@
+[package]
+name = "mtga-tools"
+version = "0.1.0"
+edition = "2024"
+default-run = "search"
+
+[dependencies]
+serde = { version = "1.0.228", features = ["std", "serde_derive"] }
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+ureq = "3.3.0"
+serde_json = "1.0"
+indicatif = "0.18.6"
+rayon = "1"
+unicode-normalization = "0.1.25"
