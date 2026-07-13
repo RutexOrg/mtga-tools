@@ -1,7 +1,15 @@
 #![allow(dead_code)]
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use std::fmt;
+
+fn null_as_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let opt: Option<String> = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
 
 #[derive(Deserialize)]
 struct Delta {
@@ -61,14 +69,19 @@ impl fmt::Display for DeltaText {
 const BASE_URL: &str = "https://archidekt.com/api/decks/v3/";
 
 // ── Enums ───────────────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeckFormat {
     Standard,
     Modern,
+    Commander,
     Legacy,
     Vintage,
-    Commander,
+    Pauper,
+    Custom,
+    Pioneer,
+    TinyLeaders,
+    Oathbreaker,
+    Peasant,
     Historic,
     Other(u32),
 }
@@ -78,10 +91,16 @@ impl DeckFormat {
         match self {
             Self::Standard => 1,
             Self::Modern => 2,
-            Self::Legacy => 3,
-            Self::Vintage => 4,
-            Self::Commander => 5,
-            Self::Historic => 16,
+            Self::Commander => 3,
+            Self::Legacy => 4,
+            Self::Vintage => 5,
+            Self::Pauper => 6,
+            Self::Custom => 7,
+            Self::Pioneer => 8,
+            Self::TinyLeaders => 9,
+            Self::Oathbreaker => 10,
+            Self::Peasant => 11,
+            Self::Historic => 16, // Оставлено по вашему коду (для Arena/МТG)
             Self::Other(id) => id,
         }
     }
@@ -90,9 +109,15 @@ impl DeckFormat {
         match id {
             1 => Self::Standard,
             2 => Self::Modern,
-            3 => Self::Legacy,
-            4 => Self::Vintage,
-            5 => Self::Commander,
+            3 => Self::Commander,
+            4 => Self::Legacy,
+            5 => Self::Vintage,
+            6 => Self::Pauper,
+            7 => Self::Custom,
+            8 => Self::Pioneer,
+            9 => Self::TinyLeaders,
+            10 => Self::Oathbreaker,
+            11 => Self::Peasant,
             16 => Self::Historic,
             other => Self::Other(other),
         }
@@ -102,9 +127,15 @@ impl DeckFormat {
         match name.to_lowercase().as_str() {
             "standard" => Some(Self::Standard),
             "modern" => Some(Self::Modern),
+            "commander" | "edh" => Some(Self::Commander),
             "legacy" => Some(Self::Legacy),
             "vintage" => Some(Self::Vintage),
-            "commander" | "edh" => Some(Self::Commander),
+            "pauper" => Some(Self::Pauper),
+            "custom" | "no format" => Some(Self::Custom),
+            "pioneer" => Some(Self::Pioneer),
+            "tiny leaders" | "tinyleaders" => Some(Self::TinyLeaders),
+            "oathbreaker" => Some(Self::Oathbreaker),
+            "peasant" => Some(Self::Peasant),
             "historic" => Some(Self::Historic),
             _ => None,
         }
@@ -116,9 +147,15 @@ impl fmt::Display for DeckFormat {
         match self {
             Self::Standard => write!(f, "Standard"),
             Self::Modern => write!(f, "Modern"),
+            Self::Commander => write!(f, "Commander"),
             Self::Legacy => write!(f, "Legacy"),
             Self::Vintage => write!(f, "Vintage"),
-            Self::Commander => write!(f, "Commander"),
+            Self::Pauper => write!(f, "Pauper"),
+            Self::Custom => write!(f, "Custom"),
+            Self::Pioneer => write!(f, "Pioneer"),
+            Self::TinyLeaders => write!(f, "Tiny Leaders"),
+            Self::Oathbreaker => write!(f, "Oathbreaker"),
+            Self::Peasant => write!(f, "Peasant"),
             Self::Historic => write!(f, "Historic"),
             Self::Other(id) => write!(f, "Format({id})"),
         }
@@ -573,7 +610,7 @@ pub struct Legalities {
     pub v1v1: String,
     #[serde(rename = "historicbrawl", default)]
     pub historic_brawl: String,
-    #[serde(rename = "competitivebrawl", default)]
+    #[serde(rename = "competitivebrawl", default, deserialize_with = "null_as_empty")]
     pub competitive_brawl: String,
     #[serde(default)]
     pub premodern: String,
@@ -628,6 +665,7 @@ pub struct ManaProduction {
 
 pub struct DeckQuery {
     pub card_name: Option<String>,
+    pub deck_name: Option<String>,
     pub format: Option<DeckFormat>,
     pub order_by: Option<OrderBy>,
     pub limit: Option<u32>,
@@ -637,6 +675,7 @@ impl Default for DeckQuery {
     fn default() -> Self {
         Self {
             card_name: None,
+            deck_name: None,
             format: None,
             order_by: None,
             limit: None,
@@ -658,6 +697,9 @@ impl ArchidektAPI {
             if decks.is_empty() {
                 if let Some(ref name) = query.card_name {
                     request = request.query("cardName", name);
+                }
+                if let Some(ref name) = query.deck_name {
+                    request = request.query("name", name);
                 }
                 if let Some(fmt) = query.format {
                     request = request.query("deckFormat", &fmt.id().to_string());

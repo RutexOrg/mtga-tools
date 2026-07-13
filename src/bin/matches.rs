@@ -25,6 +25,10 @@ enum Command {
         min: f64,
         #[arg(long)]
         min_size: Option<u32>,
+        #[arg(long, short = 'n')]
+        name: Option<String>,
+        #[arg(long, short = 'c', action = clap::ArgAction::Append)]
+        card: Vec<String>,
     },
     Show {
         deck_id: i64,
@@ -103,11 +107,13 @@ impl DeckMatch {
     }
 }
 
-fn list_matches(db: &Db, min: f64, min_size: Option<u32>) -> Result<(), Box<dyn std::error::Error>> {
+fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<String>, card_filters: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let (set_cn, by_name) = load_collection()?;
     let decks = db.all_decks()?;
     let all_cards = db.all_deck_cards()?;
     let cards_by_deck: HashMap<i64, Vec<_>> = all_cards.into_iter().collect();
+
+    let normalized_card_filters: Vec<String> = card_filters.iter().map(|c| normalize_name(c)).collect();
 
     let pb = ProgressBar::new(decks.len() as u64);
     pb.set_message("Scanning decks...");
@@ -116,7 +122,20 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>) -> Result<(), Box<dyn 
         .par_iter()
         .filter_map(|deck| {
             pb.inc(1);
+            if let Some(n) = name_filter {
+                if !deck.name.to_lowercase().contains(&n.to_lowercase()) {
+                    return None;
+                }
+            }
             let cards = cards_by_deck.get(&deck.id)?;
+            if !normalized_card_filters.is_empty() {
+                let deck_card_names: Vec<String> = cards.iter().map(|c| normalize_name(&c.card_name)).collect();
+                for nf in &normalized_card_filters {
+                    if !deck_card_names.iter().any(|dn| dn.contains(nf.as_str())) {
+                        return None;
+                    }
+                }
+            }
             let total: u32 = cards.iter().map(|c| c.count.max(0) as u32).sum();
             if let Some(ms) = min_size {
                 if total < ms { return None; }
@@ -143,13 +162,22 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>) -> Result<(), Box<dyn 
     matches.sort_by(|a, b| b.ratio().partial_cmp(&a.ratio()).unwrap());
     matches.retain(|m| m.ratio() >= min);
 
+    let (main, small): (Vec<_>, Vec<_>) = matches.into_iter().partition(|m| m.total >= 60);
+
     println!("Deck matches (>= {:.0}%):\n", min * 100.0);
     println!("{:>6}  {:>5}/{:<5} {:>5}  {}", "ID", "Own", "Total", "Pct", "Name");
     println!("{}", "-".repeat(60));
-    for m in &matches {
+    for m in &main {
         println!("{:>6}  {:>5}/{:<5} {:>4.1}%  {} [{}]  https://archidekt.com/decks/{}", m.id, m.owned, m.total, m.ratio() * 100.0, m.name, m.format, m.id);
     }
-    println!("\n{} decks found.", matches.len());
+    if !small.is_empty() {
+        println!("\nSmall decks (< 60 cards):");
+        println!("{}", "-".repeat(60));
+        for m in &small {
+            println!("{:>6}  {:>5}/{:<5} {:>4.1}%  {} [{}]  https://archidekt.com/decks/{}", m.id, m.owned, m.total, m.ratio() * 100.0, m.name, m.format, m.id);
+        }
+    }
+    println!("\n{} decks found.", main.len() + small.len());
     Ok(())
 }
 
@@ -195,7 +223,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Db::open(&cli.db)?;
 
     match cli.command {
-        Command::List { min, min_size } => list_matches(&db, min, min_size),
+        Command::List { min, min_size, name, card } => list_matches(&db, min, min_size, &name, &card),
         Command::Show { deck_id } => show_deck(&db, deck_id),
     }
 }

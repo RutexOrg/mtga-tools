@@ -6,7 +6,11 @@ use mtga_tools::db::Db;
 #[derive(Parser)]
 #[command(name = "search", about = "Search Archidekt for decks containing a card")]
 struct Cli {
-    card_name: String,
+    #[arg(long)]
+    card_name: Option<String>,
+
+    #[arg(long, short = 'n')]
+    name: Option<String>,
 
     #[arg(short, long, default_value_t = 50)]
     limit: u32,
@@ -58,15 +62,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }));
 
     let query = DeckQuery {
-        card_name: Some(cli.card_name.clone()),
+        card_name: cli.card_name.clone(),
+        deck_name: cli.name.clone(),
         format,
         order_by: Some(cli.order.into()),
         limit: Some(cli.limit),
     };
 
     println!(
-        "Searching for '{}' (limit={})...",
-        cli.card_name, cli.limit,
+        "Searching for {} (limit={})...",
+        cli.card_name.as_deref().or(cli.name.as_deref()).unwrap_or("(any)"),
+        cli.limit,
     );
 
     let decks = ArchidektAPI::find_decks(&query)?;
