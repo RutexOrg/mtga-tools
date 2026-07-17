@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("{deck}");
 
     db.upsert_deck(&deck)?;
-    db.replace_cards(cli.deck_id, &deck.cards)?;
+    db.replace_cards(cli.deck_id, &deck.card_entries())?;
 
     println!("Saved to database with {} cards.", deck.cards.len());
     Ok(())

@@ -71,7 +71,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!(
         "Searching for {} (limit={})...",
-        cli.card_name.as_deref().or(cli.name.as_deref()).unwrap_or("(any)"),
+        cli.card_name.as_deref().or(cli.name.as_deref()).unwrap_or("any"),
         cli.limit,
     );
 
@@ -102,7 +102,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(detail) => {
                 let count = detail.cards.len() as u32;
                 db.upsert_deck(&detail)?;
-                db.replace_cards(id, &detail.cards)?;
+                db.replace_cards(id, &detail.card_entries())?;
                 fetched += 1;
                 println!(" {count} cards saved.");
             }

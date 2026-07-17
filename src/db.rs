@@ -1,9 +1,10 @@
 use std::io::{self, Write};
 use std::path::Path;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 
-use crate::archidekt::{DeckCard, DeckDetail};
+use crate::archidekt::DeckDetail;
+use crate::card::CardEntry;
 
 const SCHEMA_VERSION: u32 = 5;
 
@@ -17,16 +18,11 @@ pub struct DeckInfo {
     pub format: String,
 }
 
-pub struct DeckCardRow {
-    pub card_name: String,
-    pub set: String,
-    pub collector_number: String,
-    pub count: i32,
-}
-
 impl Db {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, rusqlite::Error> {
         let conn = Connection::open(path)?;
+
+        conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;")?;
 
         let version: u32 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -49,6 +45,13 @@ impl Db {
 
         conn.execute_batch("DROP TABLE IF EXISTS deck_cards; DROP TABLE IF EXISTS decks;")?;
         Self::create_tables(&conn)?;
+        Ok(Self { conn })
+    }
+
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, rusqlite::Error> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
         Ok(Self { conn })
     }
 
@@ -134,20 +137,18 @@ impl Db {
     pub fn replace_cards(
         &self,
         deck_id: i64,
-        cards: &[DeckCard],
+        cards: &[CardEntry],
     ) -> Result<(), rusqlite::Error> {
         self.conn
             .execute("DELETE FROM deck_cards WHERE deck_id = ?1", params![deck_id])?;
 
         // Deduplicate by (set, cn) — sum quantities
         use std::collections::HashMap;
-        let mut merged: HashMap<(String, String), (String, i64, i32)> = HashMap::new();
-        for dc in cards {
-            let set = dc.card.edition.code.to_uppercase();
-            let cn = clean_collector_number(&dc.card.collector_number);
-            let key = (set.clone(), cn.clone());
-            let entry = merged.entry(key).or_insert((dc.card.oracle_card.name.clone(), dc.card.id, 0));
-            entry.2 += dc.quantity;
+        let mut merged: HashMap<(&str, &str), (&str, u32)> = HashMap::new();
+        for c in cards {
+            let key = (c.set.as_str(), c.cn.as_str());
+            let entry = merged.entry(key).or_insert((&c.name, 0));
+            entry.1 += c.count;
         }
 
         let mut stmt = self.conn.prepare(
@@ -155,8 +156,8 @@ impl Db {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
 
-        for ((set, cn), (name, archidekt_id, count)) in merged {
-            stmt.execute(params![deck_id, archidekt_id, name, set, cn, count])?;
+        for ((set, cn), (name, count)) in merged {
+            stmt.execute(params![deck_id, 0, name, set, cn, count as i32])?;
         }
 
         Ok(())
@@ -185,38 +186,38 @@ impl Db {
         rows.collect()
     }
 
-    pub fn deck_cards(&self, deck_id: i64) -> Result<Vec<DeckCardRow>, rusqlite::Error> {
+    pub fn deck_cards(&self, deck_id: i64) -> Result<Vec<CardEntry>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
             "SELECT card_name, [set], collector_number, count FROM deck_cards WHERE deck_id = ?1",
         )?;
         let rows = stmt.query_map(params![deck_id], |row| {
-            Ok(DeckCardRow {
-                card_name: row.get(0)?,
-                set: row.get(1)?,
-                collector_number: row.get(2)?,
-                count: row.get(3)?,
-            })
+            Ok(CardEntry::new(
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i32>(3)?.max(0) as u32,
+            ))
         })?;
         rows.collect()
     }
 
-    pub fn all_deck_cards(&self) -> Result<Vec<(i64, Vec<DeckCardRow>)>, rusqlite::Error> {
+    pub fn all_deck_cards(&self) -> Result<Vec<(i64, Vec<CardEntry>)>, rusqlite::Error> {
         let mut stmt = self.conn.prepare(
             "SELECT deck_id, card_name, [set], collector_number, count FROM deck_cards ORDER BY deck_id",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
-                DeckCardRow {
-                    card_name: row.get(1)?,
-                    set: row.get(2)?,
-                    collector_number: row.get(3)?,
-                    count: row.get(4)?,
-                },
+                CardEntry::new(
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i32>(4)?.max(0) as u32,
+                ),
             ))
         })?;
 
-        let mut result: Vec<(i64, Vec<DeckCardRow>)> = Vec::new();
+        let mut result: Vec<(i64, Vec<CardEntry>)> = Vec::new();
         for row in rows {
             let (deck_id, card) = row?;
             match result.last_mut() {
@@ -226,29 +227,4 @@ impl Db {
         }
         Ok(result)
     }
-}
-
-/// Normalize a collector number to digits-only for matching with Arena collections.
-///
-/// Handles:
-/// - `"201★"` → `"201"`
-/// - `"10E-270"` → `"270"` (Scryfall dash format: take part after last dash)
-/// - `"SOK-144"` → `"144"`
-/// - `"152p"`, `"100s"`, `"1012a"` → strip trailing variant suffix
-/// - `"C18-222"` → `"222"`
-fn clean_collector_number(raw: &str) -> String {
-    // Take part after last dash if present
-    let base = match raw.rfind('-') {
-        Some(pos) => &raw[pos + 1..],
-        None => raw,
-    };
-
-    // Strip ★
-    let base = base.replace('★', "");
-
-    // Strip trailing single-letter variant suffix (p, s, a, b, c, d, z, etc.)
-    let base = base.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-
-    // Keep only digits
-    base.chars().filter(|c| c.is_ascii_digit()).collect()
 }

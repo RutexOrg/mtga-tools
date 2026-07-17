@@ -83,11 +83,11 @@ pub enum DeckFormat {
     Oathbreaker,
     Peasant,
     Historic,
-    Other(u32),
+    Other(i32),
 }
 
 impl DeckFormat {
-    pub fn id(self) -> u32 {
+    pub fn id(self) -> i32 {
         match self {
             Self::Standard => 1,
             Self::Modern => 2,
@@ -100,12 +100,12 @@ impl DeckFormat {
             Self::TinyLeaders => 9,
             Self::Oathbreaker => 10,
             Self::Peasant => 11,
-            Self::Historic => 16, // Оставлено по вашему коду (для Arena/МТG)
+            Self::Historic => 16,
             Self::Other(id) => id,
         }
     }
 
-    pub fn from_id(id: u32) -> Self {
+    pub fn from_id(id: i32) -> Self {
         match id {
             1 => Self::Standard,
             2 => Self::Modern,
@@ -167,7 +167,7 @@ impl<'de> Deserialize<'de> for DeckFormat {
     where
         D: serde::Deserializer<'de>,
     {
-        let id = u32::deserialize(deserializer)?;
+        let id = i32::deserialize(deserializer)?;
         Ok(Self::from_id(id))
     }
 }
@@ -261,15 +261,15 @@ pub struct Owner {
 #[derive(Debug, Deserialize)]
 pub struct Colors {
     #[serde(rename = "W")]
-    pub w: u32,
+    pub w: i32,
     #[serde(rename = "U")]
-    pub u: u32,
+    pub u: i32,
     #[serde(rename = "B")]
-    pub b: u32,
+    pub b: i32,
     #[serde(rename = "R")]
-    pub r: u32,
+    pub r: i32,
     #[serde(rename = "G")]
-    pub g: u32,
+    pub g: i32,
 }
 
 #[derive(Debug, Deserialize)]
@@ -285,7 +285,7 @@ pub struct Tag {
 pub struct Deck {
     pub id: i64,
     pub name: String,
-    pub size: u32,
+    pub size: i32,
     #[serde(rename = "updatedAt")]
     pub updated_at: String,
     #[serde(rename = "createdAt")]
@@ -293,20 +293,20 @@ pub struct Deck {
     #[serde(rename = "deckFormat")]
     pub deck_format: DeckFormat,
     #[serde(rename = "edhBracket")]
-    pub edh_bracket: Option<u32>,
+    pub edh_bracket: Option<i32>,
     #[serde(default)]
     pub featured: String,
     #[serde(rename = "customFeatured", default)]
     pub custom_featured: String,
     #[serde(rename = "viewCount", default)]
-    pub view_count: u32,
+    pub view_count: i32,
     #[serde(default)]
     pub private: bool,
     #[serde(default)]
     pub unlisted: bool,
     #[serde(default)]
     pub theorycrafted: bool,
-    pub game: Option<u32>,
+    pub game: Option<i32>,
     #[serde(default)]
     pub tags: Vec<Tag>,
     #[serde(rename = "parentFolderId")]
@@ -355,8 +355,9 @@ pub struct DeckDetail {
     #[serde(rename = "deckFormat")]
     pub deck_format: DeckFormat,
     #[serde(rename = "edhBracket")]
-    pub edh_bracket: Option<u32>,
-    pub game: Option<u32>,
+    pub edh_bracket: Option<i32>,
+    #[serde(default)]
+    pub game: Option<i32>,
     pub description: DeltaText,
     #[serde(rename = "viewCount")]
     pub view_count: i64,
@@ -416,6 +417,12 @@ impl fmt::Display for DeckDetail {
             self.view_count,
             self.owner.username,
         )
+    }
+}
+
+impl DeckDetail {
+    pub fn card_entries(&self) -> Vec<crate::card::CardEntry> {
+        self.cards.iter().map(crate::card::CardEntry::from).collect()
     }
 }
 
