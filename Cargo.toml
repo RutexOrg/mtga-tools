@@ -5,7 +5,7 @@ edition = "2024"
 default-run = "search"
 
 [dependencies]
-serde = { version = "1.0.228", features = ["std", "serde_derive"] }
+serde = { version = "1.0", features = ["std", "serde_derive"] }
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 
@@ -19,3 +19,6 @@ unicode-normalization = "0.1.25"
 flate2 = "1"
 urlencoding = "2"
 directories = "6.0.0"
+
+impersonate-rs = { git = "https://github.com/rutexd/impersonate-rs", rev = "c4eb06dc5decb40b021bc266fb31cab288020bc4"}
+rand = "0.10.2"

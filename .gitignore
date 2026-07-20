@@ -42,3 +42,4 @@ mtga*.db
 # Debug
 *.js
 settings.json
+test_client.rs
