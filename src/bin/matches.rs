@@ -31,6 +31,8 @@ enum Command {
         name: Option<String>,
         #[arg(long, short = 'c', action = clap::ArgAction::Append)]
         card: Vec<String>,
+        #[arg(long)]
+        allow_errors: bool,
     },
     Show {
         deck_id: i64,
@@ -125,13 +127,6 @@ impl DeckMatch {
     }
 }
 
-fn format_arena(arena: &ArenaCompat) -> String {
-    let h = if arena.historic_legal { "H" } else { "-" };
-    let t = if arena.timeless_legal { "T" } else { "-" };
-    let b = if arena.brawl_legal { "B" } else { "-" };
-    format!(" [{h}{t}{b}]")
-}
-
 const GREEN: &str = "\x1b[32m";
 const RED: &str = "\x1b[31m";
 const RESET: &str = "\x1b[0m";
@@ -145,16 +140,15 @@ fn format_issues(a: &ArenaCompat) -> Option<String> {
 }
 
 fn print_deck_line(m: &DeckMatch) {
-    let arena = format_arena(&m.arena);
     let green = m.arena.historic_legal;
     let suffix = format_issues(&m.arena).map(|s| format!(" {RED}{s}{RESET}")).unwrap_or_default();
 
     if green {
-        println!("{GREEN}{:>6}{RESET}  {:>5}/{:<5} {:>4.1}%  {} [{}]{}  {GREEN}https://archidekt.com/decks/{}{RESET}",
-            m.id, m.owned, m.total, m.ratio() * 100.0, m.name, m.format, arena, m.id);
+        println!("{GREEN}{:>6}{RESET}  {:>5}/{:<5} {:>4.1}%  {} [{}]  {GREEN}https://archidekt.com/decks/{}{RESET}",
+            m.id, m.owned, m.total, m.ratio() * 100.0, m.name, m.format, m.id);
     } else {
-        println!("{:>6}  {:>5}/{:<5} {:>4.1}%  {} [{}]{}  https://archidekt.com/decks/{}{suffix}",
-            m.id, m.owned, m.total, m.ratio() * 100.0, m.name, m.format, arena, m.id);
+        println!("{:>6}  {:>5}/{:<5} {:>4.1}%  {} [{}]  https://archidekt.com/decks/{}{suffix}",
+            m.id, m.owned, m.total, m.ratio() * 100.0, m.name, m.format, m.id);
     }
 }
 
@@ -162,7 +156,7 @@ fn is_mana_deck(m: &DeckMatch) -> bool {
     m.unique_names > 0 && (m.total as f64 / m.unique_names as f64) >= 6.0 && m.total >= 60
 }
 
-fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<String>, card_filters: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<String>, card_filters: &[String], allow_errors: bool) -> Result<(), Box<dyn std::error::Error>> {
     let (set_cn, by_name) = load_collection()?;
 
     let decks = db.all_decks()?;
@@ -193,7 +187,7 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
                     }
                 }
             }
-            let total: u32 = cards.iter().map(|c| c.count).sum();
+            let total: u32 = cards.iter().map(|c| c.count).fold(0u32, |a, b| a.saturating_add(b));
             if total < 30 { return None; }
             if let Some(ms) = min_size {
                 if total < ms { return None; }
@@ -206,7 +200,7 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
                 let norm = normalize_name(&c.name);
                 let from_name = by_name.get(&norm).copied().unwrap_or(0);
                 from_set.max(from_name).min(need)
-            }).sum();
+            }).fold(0u32, |a, b| a.saturating_add(b));
             if total > 0 {
                 Some(DeckCandidate { id: deck.id, name: deck.name.clone(), format: deck.format.clone(), owned, total, unique_names })
             } else {
@@ -235,8 +229,8 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
 
         // Check each format, collect per-format legality and per-card worst status
         use std::collections::HashMap;
-        // card_name → (count, worst_legality)
-        let mut card_worst: HashMap<String, (u32, LegalityStatus)> = HashMap::new();
+        // card_name → (count, worst_legality, available_on_arena)
+        let mut card_worst: HashMap<String, (u32, LegalityStatus, bool)> = HashMap::new();
 
         let mut historic_legal = true;
         let mut timeless_legal = true;
@@ -252,7 +246,7 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
                 _ => {}
             }
             for check in &result.card_checks {
-                let entry = card_worst.entry(check.name.clone()).or_insert((check.count, check.legality.clone()));
+                let entry = card_worst.entry(check.name.clone()).or_insert((check.count, check.legality.clone(), check.available_on_arena));
                 // Take worse: Banned > NotFound > NotLegal > Legal
                 let worse = match (&entry.1, &check.legality) {
                     (_, LegalityStatus::Banned) => LegalityStatus::Banned,
@@ -264,17 +258,19 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
                     _ => LegalityStatus::Legal,
                 };
                 entry.1 = worse;
+                entry.2 = entry.2 && check.available_on_arena;
             }
         }
 
         let mut not_in_arena = 0u32;
         let mut banned = 0u32;
         let mut not_legal = 0u32;
-        for (_, (_, status)) in &card_worst {
+        for (_, status, available) in card_worst.values() {
             match status {
                 LegalityStatus::NotFound => not_in_arena += 1,
-                LegalityStatus::Banned => banned += 1,
+                LegalityStatus::NotLegal if !available => not_in_arena += 1,
                 LegalityStatus::NotLegal => not_legal += 1,
+                LegalityStatus::Banned => banned += 1,
                 _ => {}
             }
         }
@@ -289,6 +285,9 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
             arena: ArenaCompat { historic_legal, timeless_legal, brawl_legal, not_in_arena, banned, not_legal },
         }
     }).collect();
+
+    let has_errors = |m: &DeckMatch| m.arena.not_in_arena > 0 || m.arena.banned > 0 || m.arena.not_legal > 0;
+    let matches: Vec<_> = if allow_errors { matches } else { matches.into_iter().filter(|m| !has_errors(m)).collect() };
 
     let (main, rest): (Vec<_>, Vec<_>) = matches.into_iter().partition(|m| !is_mana_deck(m) && m.total >= 60);
     let (mana, small): (Vec<_>, Vec<_>) = rest.into_iter().partition(|m| is_mana_deck(m));
@@ -360,7 +359,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Db::open_readonly(&cli.db)?;
 
     match cli.command {
-        Command::List { min, min_size, name, card } => list_matches(&db, min, min_size, &name, &card),
+        Command::List { min, min_size, name, card, allow_errors } => list_matches(&db, min, min_size, &name, &card, allow_errors),
         Command::Show { deck_id } => show_deck(&db, deck_id),
     }
 }
