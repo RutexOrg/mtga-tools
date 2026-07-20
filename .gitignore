@@ -37,4 +37,8 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 # Added by cargo
 
 /target
-mtga.db
+mtga*.db
+
+# Debug
+*.js
+settings.json
