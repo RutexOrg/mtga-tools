@@ -36,7 +36,7 @@ impl Display for DeckSummary {
 
 #[derive(Debug, Clone)]
 pub struct DeckDetail {
-    pub id: String,
+    pub provider_id: String,
     pub name: String,
     pub description: String,
     pub format: String,
@@ -50,7 +50,7 @@ pub struct DeckDetail {
 
 impl Display for DeckDetail {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {} [{}] cards={} views={} by {} src={}", self.id, self.name, self.format, self.cards.len(), self.view_count, self.owner, self.source)
+        write!(f, "{} {} [{}] cards={} views={} by {} src={}", self.provider_id, self.name, self.format, self.cards.len(), self.view_count, self.owner, self.source)
     }
 }
 

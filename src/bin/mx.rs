@@ -61,14 +61,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("Cards:");
     for card in &detail.cards {
         // println!("{}x {}", card.quantity, card.name);
-        println!("{:?}", card);
+        // println!("{:?}", card);
     }
 
     println!();
     println!("====================");
     println!("RAW DECK STRUCT");
     println!("====================");
-    println!("{:#?}", detail);
+    // println!("{:#?}", detail);
+
+    // println!("{}", "=".repeat(10));
+    // dbg!(MoxfieldAPI::card_name_to_id("Cultivate", None)?);
 
     Ok(())
 }

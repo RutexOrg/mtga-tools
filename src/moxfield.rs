@@ -11,8 +11,7 @@ use serde::Deserialize;
 use impersonate_rs::Response;
 
 use crate::card::clean_collector_number;
-use crate::share;
-use crate::share::DeckSource;
+use crate::share::{DeckCard, DeckDetail, DeckSource, DeckSummary};
 
 const PAGE_SIZE: u32 = 100;
 const RATE_LIMIT_DELAY: Duration = Duration::from_millis(667);
@@ -404,7 +403,6 @@ impl MoxfieldAPI {
             return Err(format!("Moxfield API error {status} on card search '{name}': {text:.200}").into());
         }
         let body: CardSearchResponse = resp.json()?;
-        dbg!(&body);
         let lower = name.to_lowercase();
         let id = body
             .data
@@ -420,7 +418,7 @@ impl MoxfieldAPI {
     pub fn find_decks(
         query: &MoxfieldQuery,
         wait: Option<&dyn Fn(Duration)>,
-    ) -> Result<Vec<share::DeckSummary>, Box<dyn Error>> {
+    ) -> Result<Vec<DeckSummary>, Box<dyn Error>> {
         let client = Self::client();
         let limit = query.limit.unwrap_or(u32::MAX);
         let mut all = Vec::new();
@@ -472,7 +470,7 @@ impl MoxfieldAPI {
                     .or_else(|| sd.authors.first().cloned())
                     .map(|a| a.user_name)
                     .unwrap_or_default();
-                all.push(share::DeckSummary {
+                all.push(DeckSummary {
                     id: sd.public_id.clone(),
                     name: sd.name,
                     format: MoxfieldFormat::from_str(&sd.format).to_string(),
@@ -492,7 +490,7 @@ impl MoxfieldAPI {
         Ok(all)
     }
 
-    pub fn fetch_deck(public_id: &str, wait: Option<&dyn Fn(Duration)>) -> Result<share::DeckDetail, Box<dyn Error>> {
+    pub fn fetch_deck(public_id: &str, wait: Option<&dyn Fn(Duration)>) -> Result<DeckDetail, Box<dyn Error>> {
         let resp = Self::send_with_retry(
             &Self::client(),
             &format!("https://api.moxfield.com/v3/decks/all/{public_id}"),
@@ -507,7 +505,7 @@ impl MoxfieldAPI {
 
         let mut cards = Vec::new();
         for (_key, entry) in &raw.boards.commanders.cards {
-            cards.push(share::DeckCard {
+            cards.push(DeckCard {
                 name: entry.card.name.clone(),
                 set: entry.card.set.to_uppercase(),
                 cn: clean_collector_number(&entry.card.collector_number),
@@ -515,7 +513,7 @@ impl MoxfieldAPI {
             });
         }
         for (_key, entry) in &raw.boards.companions.cards {
-            cards.push(share::DeckCard {
+            cards.push(DeckCard {
                 name: entry.card.name.clone(),
                 set: entry.card.set.to_uppercase(),
                 cn: clean_collector_number(&entry.card.collector_number),
@@ -523,7 +521,7 @@ impl MoxfieldAPI {
             });
         }
         for (_key, entry) in &raw.boards.mainboard.cards {
-            cards.push(share::DeckCard {
+            cards.push(DeckCard {
                 name: entry.card.name.clone(),
                 set: entry.card.set.to_uppercase(),
                 cn: clean_collector_number(&entry.card.collector_number),
@@ -536,8 +534,8 @@ impl MoxfieldAPI {
             .or_else(|| raw.authors.first().cloned())
             .map(|a| a.user_name)
             .unwrap_or_default();
-        Ok(share::DeckDetail {
-            id: raw.id,
+        Ok(DeckDetail {
+            provider_id: raw.public_id,
             name: raw.name,
             description: raw.description,
             format: MoxfieldFormat::from_str(&raw.format).to_string(),

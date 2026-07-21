@@ -35,7 +35,7 @@ enum Command {
         allow_errors: bool,
     },
     Show {
-        deck_id: i64,
+        provider_id: String,
     },
 }
 
@@ -97,9 +97,10 @@ struct ArenaCompat {
 }
 
 struct DeckMatch {
-    id: i64,
+    provider_id: String,
     name: String,
     format: String,
+    url: String,
     owned: u32,
     total: u32,
     unique_names: u32,
@@ -107,9 +108,10 @@ struct DeckMatch {
 }
 
 struct DeckCandidate {
-    id: i64,
+    provider_id: String,
     name: String,
     format: String,
+    url: String,
     owned: u32,
     total: u32,
     unique_names: u32,
@@ -144,11 +146,11 @@ fn print_deck_line(m: &DeckMatch) {
     let suffix = format_issues(&m.arena).map(|s| format!(" {RED}{s}{RESET}")).unwrap_or_default();
 
     if green {
-        println!("{GREEN}{:>6}{RESET}  {:>5}/{:<5} {:>4.1}%  {} [{}]  {GREEN}https://archidekt.com/decks/{}{RESET}",
-            m.id, m.owned, m.total, m.ratio() * 100.0, m.name, m.format, m.id);
+        println!("{GREEN}{:>8}{RESET}  {:>5}/{:<5} {:>4.1}%  {} [{}]  {GREEN}{}{RESET}",
+            m.provider_id, m.owned, m.total, m.ratio() * 100.0, m.name, m.format, m.url);
     } else {
-        println!("{:>6}  {:>5}/{:<5} {:>4.1}%  {} [{}]  https://archidekt.com/decks/{}{suffix}",
-            m.id, m.owned, m.total, m.ratio() * 100.0, m.name, m.format, m.id);
+        println!("{:>8}  {:>5}/{:<5} {:>4.1}%  {} [{}]  {}{suffix}",
+            m.provider_id, m.owned, m.total, m.ratio() * 100.0, m.name, m.format, m.url);
     }
 }
 
@@ -159,9 +161,9 @@ fn is_mana_deck(m: &DeckMatch) -> bool {
 fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<String>, card_filters: &[String], allow_errors: bool) -> Result<(), Box<dyn std::error::Error>> {
     let (set_cn, by_name) = load_collection()?;
 
-    let decks = db.all_decks()?;
+    let decks = db.get_all_decks()?;
     let all_cards = db.all_deck_cards()?;
-    let cards_by_deck: HashMap<i64, Vec<_>> = all_cards.into_iter().collect();
+    let cards_by_deck: HashMap<String, Vec<_>> = all_cards.into_iter().collect();
 
     let normalized_card_filters: Vec<String> = card_filters.iter().map(|c| normalize_name(c)).collect();
 
@@ -178,7 +180,7 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
                     return None;
                 }
             }
-            let cards = cards_by_deck.get(&deck.id)?;
+            let cards = cards_by_deck.get(&deck.provider_id)?;
             if !normalized_card_filters.is_empty() {
                 let deck_card_names: Vec<String> = cards.iter().map(|c| normalize_name(&c.name)).collect();
                 for nf in &normalized_card_filters {
@@ -193,6 +195,7 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
                 if total < ms { return None; }
             }
             let unique_names = cards.len() as u32;
+            let url = deck.url();
             let owned: u32 = cards.iter().map(|c| {
                 let need = c.count;
                 let key = (c.set.to_uppercase(), c.cn.clone());
@@ -202,7 +205,7 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
                 from_set.max(from_name).min(need)
             }).fold(0u32, |a, b| a.saturating_add(b));
             if total > 0 {
-                Some(DeckCandidate { id: deck.id, name: deck.name.clone(), format: deck.format.clone(), owned, total, unique_names })
+                Some(DeckCandidate { provider_id: deck.provider_id.clone(), name: deck.name.clone(), format: deck.format.clone(), url, owned, total, unique_names })
             } else {
                 None
             }
@@ -222,7 +225,7 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
     let arena_formats = [ArenaFormat::Historic, ArenaFormat::Timeless, ArenaFormat::Brawl];
 
     let matches: Vec<DeckMatch> = candidates.par_iter().map(|c| {
-        let cards = cards_by_deck.get(&c.id).unwrap();
+        let cards = cards_by_deck.get(&c.provider_id).unwrap();
         let deck_cards: Vec<(String, u32)> = cards.iter()
             .map(|c| (c.name.clone(), c.count))
             .collect();
@@ -276,9 +279,10 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
         }
 
         DeckMatch {
-            id: c.id,
+            provider_id: c.provider_id.clone(),
             name: c.name.clone(),
             format: c.format.clone(),
+            url: c.url.clone(),
             owned: c.owned,
             total: c.total,
             unique_names: c.unique_names,
@@ -293,7 +297,7 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
     let (mana, small): (Vec<_>, Vec<_>) = rest.into_iter().partition(|m| is_mana_deck(m));
 
     println!("Deck matches (>= {:.0}%):\n", min * 100.0);
-    println!("{:>6}  {:>5}/{:<5} {:>5}  {}", "ID", "Own", "Total", "Pct", "Name");
+    println!("{:>8}  {:>5}/{:<5} {:>5}  {}", "ID", "Own", "Total", "Pct", "Name");
     println!("{}", "-".repeat(60));
     for m in &main {
         print_deck_line(m);
@@ -317,14 +321,14 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
     Ok(())
 }
 
-fn show_deck(db: &Db, deck_id: i64) -> Result<(), Box<dyn std::error::Error>> {
+fn show_deck(db: &Db, provider_id: &str) -> Result<(), Box<dyn std::error::Error>> {
     let (set_cn, by_name) = load_collection()?;
-    let decks = db.all_decks()?;
-    let deck = decks.iter().find(|d| d.id == deck_id)
-        .ok_or_else(|| format!("Deck {deck_id} not found"))?;
-    let cards = db.deck_cards(deck_id)?;
+    let decks = db.get_all_decks()?;
+    let deck = decks.iter().find(|d| d.provider_id == provider_id)
+        .ok_or_else(|| format!("Deck {provider_id} not found"))?;
+    let cards = db.deck_cards(provider_id)?;
 
-    println!("Deck #{}: {} [{}]\n", deck.id, deck.name, deck.format);
+    println!("Deck #{}: {} [{}]\n", deck.provider_id, deck.name, deck.format);
     println!("{:>5}  {:>5}  {:>3}  {:<30}  {:>3}  {:<4}  {}", "Own", "Need", "Set", "Name", "CN", "Via", "Match");
     println!("{}", "-".repeat(80));
 
@@ -360,6 +364,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match cli.command {
         Command::List { min, min_size, name, card, allow_errors } => list_matches(&db, min, min_size, &name, &card, allow_errors),
-        Command::Show { deck_id } => show_deck(&db, deck_id),
+        Command::Show { provider_id } => show_deck(&db, &provider_id),
     }
 }

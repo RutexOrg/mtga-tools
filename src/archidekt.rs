@@ -4,7 +4,7 @@ use std::fmt::{self, Display, Formatter};
 use serde::{Deserialize, Deserializer};
 
 use crate::card::clean_collector_number;
-use crate::share;
+use crate::share::{self, DeckDetail};
 use crate::share::DeckSource;
 
 fn null_as_empty<'de, D>(d: D) -> Result<String, D::Error>
@@ -739,7 +739,7 @@ impl ArchidektAPI {
         Ok(decks)
     }
 
-    pub fn fetch_deck(id: i64) -> Result<share::DeckDetail, Box<dyn std::error::Error>> {
+    pub fn fetch_deck(id: i64) -> Result<DeckDetail, Box<dyn std::error::Error>> {
         let body = ureq::Agent::new_with_defaults()
             .get(&format!("https://archidekt.com/api/decks/{id}/"))
             .header("Accept", "application/json")
@@ -758,8 +758,8 @@ impl ArchidektAPI {
             })
             .collect();
 
-        Ok(share::DeckDetail {
-            id: deck.id.to_string(),
+        Ok(DeckDetail {
+            provider_id: deck.id.to_string(),
             name: deck.name,
             description: deck.description.to_string(),
             format: deck.deck_format.to_string(),
