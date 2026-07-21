@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::archidekt::DeckCard;
+use crate::share::DeckCard;
 
 /// Unified card representation — the single internal type across the project.
 ///
@@ -70,10 +70,10 @@ pub fn clean_collector_number(raw: &str) -> String {
 impl From<&DeckCard> for CardEntry {
     fn from(dc: &DeckCard) -> Self {
         Self {
-            name: dc.card.oracle_card.name.clone(),
-            set: dc.card.edition.code.to_uppercase(),
-            cn: clean_collector_number(&dc.card.collector_number),
-            count: dc.quantity.max(0) as u32,
+            name: dc.name.clone(),
+            set: dc.set.to_uppercase(),
+            cn: clean_collector_number(&dc.cn),
+            count: dc.quantity,
         }
     }
 }

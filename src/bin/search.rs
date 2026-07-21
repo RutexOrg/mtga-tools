@@ -81,7 +81,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cached = if cli.force {
         std::collections::HashSet::new()
     } else {
-        let ids: Vec<i64> = decks.iter().map(|d| d.id).collect();
+        let ids: Vec<i64> = decks.iter().filter_map(|d| d.id.parse::<i64>().ok()).collect();
         db.existing_deck_ids(&ids)?
     };
 
@@ -89,7 +89,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut skipped = 0u32;
 
     for (i, deck) in decks.iter().enumerate() {
-        let id = deck.id;
+        let Some(id) = deck.id.parse::<i64>().ok() else {
+            eprintln!("[{}] skipping non-integer id: {}", i + 1, deck.id);
+            continue;
+        };
 
         if cached.contains(&id) {
             skipped += 1;

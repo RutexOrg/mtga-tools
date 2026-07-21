@@ -1,39 +1,38 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::fmt;
-use std::sync::OnceLock;
-use std::time::SystemTime;
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+use std::sync::{Mutex, OnceLock};
+use std::thread;
+use std::time::{Duration, SystemTime};
 use serde::Deserialize;
 
-use crate::card::CardEntry;
+use impersonate_rs::Response;
 
-const PAGE_SIZE: u32 = 100; // looks to be max
+use crate::card::clean_collector_number;
+use crate::share;
+use crate::share::DeckSource;
+
+const PAGE_SIZE: u32 = 100;
+const RATE_LIMIT_DELAY: Duration = Duration::from_millis(667);
+const MAX_RETRIES: u32 = 5;
+const BASE_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 fn moxfield_version() -> String {
     let epoch = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-
     let days = epoch / 86400;
     let year = 1970 + (days as f64 / 365.25) as u64;
-
-    let month = {
-        let rem = (days as f64 / 30.44) as u64 % 12;
-        rem.max(1)
-    };
-
-    let day_candidate = {
+    let month = ((days as f64 / 30.44) as u64 % 12).max(1);
+    let day = {
         let d = days - ((year - 1970) as f64 * 365.25) as u64;
-        let month_offset = ((month - 1) as f64 * 30.44) as u64;
-        let d = d.saturating_sub(month_offset);
-        d.max(1).min(31)
+        (d - ((month - 1) as f64 * 30.44) as u64).max(1).min(31)
     };
-
-    format!("{year}.{month:02}.{day_candidate:02}.1")
+    format!("{year}.{month:02}.{day:02}.1")
 }
-
 
 #[derive(Debug, Clone)]
 pub enum MoxfieldFormat {
@@ -68,8 +67,8 @@ impl MoxfieldFormat {
     }
 }
 
-impl fmt::Display for MoxfieldFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for MoxfieldFormat {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Standard => write!(f, "Standard"),
             Self::Modern => write!(f, "Modern"),
@@ -86,15 +85,16 @@ impl fmt::Display for MoxfieldFormat {
     }
 }
 
+
 #[derive(Debug, Deserialize)]
-struct SearchResponse {
-    data: Vec<SearchDeck>,
+struct MoxSearchResponse {
+    data: Vec<MoxSearchDeck>,
     #[serde(rename = "totalPages")]
     total_pages: u32,
 }
 
 #[derive(Debug, Deserialize)]
-struct SearchDeck {
+struct MoxSearchDeck {
     #[serde(rename = "publicId")]
     public_id: String,
     name: String,
@@ -112,24 +112,23 @@ struct SearchDeck {
     #[serde(rename = "viewCount")]
     view_count: u32,
     #[serde(default)]
-    authors: Vec<SearchAuthor>,
+    authors: Vec<MoxSearchAuthor>,
     #[serde(rename = "createdByUser")]
-    created_by_user: Option<SearchAuthor>,
+    created_by_user: Option<MoxSearchAuthor>,
     #[serde(rename = "publicUrl")]
     public_url: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct SearchAuthor {
+struct MoxSearchAuthor {
     #[serde(rename = "userName")]
     user_name: String,
     #[serde(rename = "displayName")]
     display_name: String,
 }
 
-
 #[derive(Debug, Deserialize)]
-struct RawDeckDetail {
+struct MoxRawDeckDetail {
     id: String,
     name: String,
     #[serde(default)]
@@ -139,11 +138,11 @@ struct RawDeckDetail {
     public_id: String,
     #[serde(rename = "viewCount")]
     view_count: u32,
-    boards: Boards,
+    boards: MoxBoards,
     #[serde(default)]
-    authors: Vec<SearchAuthor>,
+    authors: Vec<MoxSearchAuthor>,
     #[serde(rename = "createdByUser")]
-    created_by_user: Option<SearchAuthor>,
+    created_by_user: Option<MoxSearchAuthor>,
     #[serde(rename = "createdAtUtc")]
     created_at_utc: String,
     #[serde(rename = "lastUpdatedAtUtc")]
@@ -151,29 +150,29 @@ struct RawDeckDetail {
 }
 
 #[derive(Debug, Deserialize)]
-struct Boards {
+struct MoxBoards {
     #[serde(default)]
-    mainboard: Board,
+    mainboard: MoxBoard,
     #[serde(default)]
-    sideboard: Board,
+    sideboard: MoxBoard,
     #[serde(default)]
-    commanders: Board,
+    commanders: MoxBoard,
     #[serde(default)]
-    companions: Board,
+    companions: MoxBoard,
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct Board {
+struct MoxBoard {
     #[serde(default)]
-    cards: HashMap<String, BoardEntry>,
+    cards: HashMap<String, MoxBoardEntry>,
     #[serde(default)]
     count: u32,
 }
 
 #[derive(Debug, Deserialize)]
-struct BoardEntry {
+struct MoxBoardEntry {
     quantity: u32,
-    card: BoardCard,
+    card: MoxBoardCard,
     #[serde(rename = "boardType")]
     board_type: String,
     #[serde(default)]
@@ -183,7 +182,7 @@ struct BoardEntry {
 }
 
 #[derive(Debug, Deserialize)]
-struct BoardCard {
+struct MoxBoardCard {
     name: String,
     set: String,
     #[serde(rename = "cn")]
@@ -191,90 +190,24 @@ struct BoardCard {
 }
 
 
-// TODO: create shared structs
-
-#[derive(Debug, Clone)]
-pub struct Deck {
-    pub id: String,
-    pub name: String,
-    pub format: MoxfieldFormat,
-    pub size: u32,
-    pub view_count: u32,
-    pub owner: String,
-    pub created_at: String,
-    pub updated_at: String,
-    pub public_id: String,
-    pub public_url: String,
-}
-
-impl fmt::Display for Deck {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} {} [{}] size={} views={} by {}",
-            self.id, self.name, self.format, self.size, self.view_count, self.owner,
-        )
+pub fn page_delay() {
+    static LAST: OnceLock<Mutex<SystemTime>> = OnceLock::new();
+    let lock = LAST.get_or_init(|| Mutex::new(SystemTime::now()));
+    let mut last = lock.lock().unwrap();
+    let elapsed = last.elapsed().unwrap_or_default();
+    if elapsed < RATE_LIMIT_DELAY {
+        thread::sleep(RATE_LIMIT_DELAY - elapsed);
     }
-}
-
-#[derive(Debug, Clone)]
-pub struct DeckDetail {
-    pub id: String,
-    pub name: String,
-    pub description: String,
-    pub format: MoxfieldFormat,
-    pub view_count: u32,
-    pub owner: String,
-    pub created_at: String,
-    pub updated_at: String,
-    pub cards: Vec<DeckCard>,
-}
-
-impl fmt::Display for DeckDetail {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} {} [{}] cards={} views={} by {}",
-            self.id, self.name, self.format, self.cards.len(), self.view_count, self.owner,
-        )
-    }
-}
-
-impl DeckDetail {
-    pub fn card_entries(&self) -> Vec<CardEntry> {
-        self.cards.iter().map(CardEntry::from).collect()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct DeckCard {
-    pub name: String,
-    pub set: String,
-    pub cn: String,
-    pub quantity: u32,
-}
-
-impl From<&DeckCard> for CardEntry {
-    fn from(dc: &DeckCard) -> Self {
-        Self::new(
-            &dc.name,
-            dc.set.to_uppercase(),
-            crate::card::clean_collector_number(&dc.cn),
-            dc.quantity,
-        )
-    }
+    *last = SystemTime::now();
 }
 
 pub struct MoxfieldQuery {
     pub filter: Option<String>,
-    pub format: Option<String>,
+    pub format: Option<MoxfieldFormat>,
     pub hub_name: Option<String>,
     pub deck_name: Option<String>,
-    /// Resolved to commanderCardId via `card_name_to_id` before the request.
     pub commander: Option<String>,
-    /// Raw commander card ID (skips name resolution).
     pub commander_card_id: Option<String>,
-    /// Raw card ID to filter by (cardId param).
     pub card_id: Option<String>,
     pub limit: Option<u32>,
 }
@@ -294,7 +227,6 @@ impl Default for MoxfieldQuery {
     }
 }
 
-
 pub struct MoxfieldAPI;
 
 impl MoxfieldAPI {
@@ -312,48 +244,114 @@ impl MoxfieldAPI {
             .get(url)
             .header("Accept", "application/json, text/plain, */*")?
             .header("Referer", "https://moxfield.com/")?
-            .header("x-moxfield-version", "2026.07.20.1")
+            .header("x-moxfield-version", &moxfield_version())
     }
 
-    fn card_id_cache() -> &'static std::sync::Mutex<HashMap<String, String>> {
-        static CACHE: OnceLock<std::sync::Mutex<HashMap<String, String>>> = OnceLock::new();
-        CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+    fn send_with_retry(
+        client: &impersonate_rs::Client,
+        url: &str,
+        wait: Option<&dyn Fn(Duration)>,
+    ) -> Result<Response, Box<dyn Error>> {
+        let mut delay = BASE_RETRY_DELAY;
+        for attempt in 0..MAX_RETRIES {
+            let resp = match Self::build_req(client, url)?.send() {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = e.to_string();
+                    if attempt + 1 < MAX_RETRIES {
+                        if let Some(w) = wait {
+                            w(delay);
+                        } else {
+                            thread::sleep(delay);
+                        }
+                        delay = delay.checked_mul(2).unwrap_or(Duration::from_secs(60));
+                        continue;
+                    }
+                    return Err(msg.into());
+                }
+            };
+            let status = resp.status();
+            if status == 429 || status >= 500 {
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .map(Duration::from_secs_f64)
+                    .unwrap_or(delay);
+                eprintln!("retrying after {retry_after:?}");
+                if attempt + 1 < MAX_RETRIES {
+                    if let Some(w) = wait {
+                        w(retry_after);
+                    } else {
+                        thread::sleep(retry_after);
+                    }
+                    delay = delay.checked_mul(2).unwrap_or(Duration::from_secs(60));
+                    continue;
+                }
+                let text = resp.text().unwrap_or_default();
+                return Err(format!("Moxfield API error {status}: {text:.200}").into());
+            }
+            return Ok(resp);
+        }
+        unreachable!()
     }
 
-    // TODO: get from NTGJSON???
-    pub fn card_name_to_id(name: &str) -> Result<String, Box<dyn std::error::Error>> {
+    fn card_id_cache() -> &'static Mutex<HashMap<String, String>> {
+        static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn card_name_to_id(name: &str, wait: Option<&dyn Fn(Duration)>) -> Result<Option<String>, Box<dyn Error>> {
         let name = name.trim();
         if let Some(id) = Self::card_id_cache().lock().unwrap().get(name) {
-            return Ok(id.clone());
+            return Ok(Some(id.clone()));
         }
-        let client = Self::client();
-        let url = format!(
-            "https://api2.moxfield.com/v2/cards/search?q={}&size=1",
-            urlencoding::encode(name)
-        );
-        let resp = Self::build_req(&client, &url)?.send()?;
+        let resp = Self::send_with_retry(
+            &Self::client(),
+            &format!(
+                "https://api2.moxfield.com/v2/cards/search?q={}&size=10",
+                urlencoding::encode(name)
+            ),
+            wait,
+        )?;
+        let status = resp.status();
+        if status != 200 {
+            let text = resp.text().unwrap_or_default();
+            return Err(format!("Moxfield API error {status} on card search '{name}': {text:.200}").into());
+        }
         let body: serde_json::Value = resp.json()?;
-        let id = body["data"][0]["id"]
-            .as_str()
-            .map(|s| s.to_owned())
-            .ok_or_else::<Box<dyn std::error::Error>, _>(|| format!("no card found for '{name}'").into())?;
-        Self::card_id_cache().lock().unwrap().insert(name.to_owned(), id.clone());
+        let lower = name.to_lowercase();
+        let id = body["data"]
+            .as_array()
+            .and_then(|arr: &Vec<serde_json::Value>| {
+                arr.iter().find(|entry: &&serde_json::Value| {
+                    entry["name"].as_str().map(|n: &str| n.to_lowercase() == lower).unwrap_or(false)
+                })
+            })
+            .and_then(|entry: &serde_json::Value| entry["id"].as_str().map(|s: &str| s.to_owned()));
+        if let Some(ref id) = id {
+            Self::card_id_cache().lock().unwrap().insert(name.to_owned(), id.clone());
+        }
         Ok(id)
     }
 
-    pub fn find_decks(query: &MoxfieldQuery) -> Result<Vec<Deck>, Box<dyn std::error::Error>> {
+    pub fn find_decks(
+        query: &MoxfieldQuery,
+        wait: Option<&dyn Fn(Duration)>,
+    ) -> Result<Vec<share::DeckSummary>, Box<dyn Error>> {
         let client = Self::client();
         let limit = query.limit.unwrap_or(u32::MAX);
         let mut all = Vec::new();
         let mut page = 1u32;
-
-        let temp_id = if let Some(ref commander) = query.commander {
-            Some(Self::card_name_to_id(commander)?)
-        } else {
-            None
-        };
+        let commander_id = query
+            .commander
+            .as_ref()
+            .map(|c| Self::card_name_to_id(c, wait))
+            .transpose()?
+            .flatten();
 
         loop {
+            page_delay();
             let mut url = format!(
                 "https://api2.moxfield.com/v2/decks/search-sfw?pageNumber={page}&pageSize={PAGE_SIZE}&sortType=Updated&sortDirection=Descending"
             );
@@ -361,7 +359,7 @@ impl MoxfieldAPI {
                 url += &format!("&filter={}", urlencoding::encode(v));
             }
             if let Some(ref v) = query.format {
-                url += &format!("&fmt={}", urlencoding::encode(v));
+                url += &format!("&fmt={}", urlencoding::encode(&v.to_string().to_lowercase()));
             }
             if let Some(ref v) = query.hub_name {
                 url += &format!("&hubName={}", urlencoding::encode(v));
@@ -369,8 +367,8 @@ impl MoxfieldAPI {
             if let Some(ref v) = query.deck_name {
                 url += &format!("&deckName={}", urlencoding::encode(v));
             }
-            if let Some(ref v) = temp_id {
-                url += &format!("&commanderCardId={}", urlencoding::encode(&v));
+            if let Some(ref v) = commander_id {
+                url += &format!("&commanderCardId={}", urlencoding::encode(v));
             } else if let Some(ref v) = query.commander_card_id {
                 url += &format!("&commanderCardId={}", urlencoding::encode(v));
             }
@@ -378,70 +376,75 @@ impl MoxfieldAPI {
                 url += &format!("&cardId={}", urlencoding::encode(v));
             }
 
-            let req = Self::build_req(&client, &url)?;
-            let resp = req.send()?;
-            let search: SearchResponse = resp.json()?;
-
+            let resp = Self::send_with_retry(&client, &url, wait)?;
+            let status = resp.status();
+            if status != 200 {
+                let text = resp.text().unwrap_or_default();
+                return Err(format!("Moxfield API error {status} on page {page}: {text:.200}").into());
+            }
+            let search: MoxSearchResponse = resp.json()?;
             let remaining = limit.saturating_sub(all.len() as u32) as usize;
-            println!("Remaining: {:?}", remaining);
             for sd in search.data.into_iter().take(remaining) {
                 let owner = sd
                     .created_by_user
                     .or_else(|| sd.authors.first().cloned())
                     .map(|a| a.user_name)
                     .unwrap_or_default();
-                all.push(Deck {
+                all.push(share::DeckSummary {
                     id: sd.public_id.clone(),
                     name: sd.name,
-                    format: MoxfieldFormat::from_str(&sd.format),
+                    format: MoxfieldFormat::from_str(&sd.format).to_string(),
                     size: sd.mainboard_count + sd.sideboard_count,
                     view_count: sd.view_count,
                     owner,
                     created_at: sd.created_at_utc,
                     updated_at: sd.last_updated_at_utc,
-                    public_id: sd.public_id,
                     public_url: sd.public_url,
                 });
             }
-
             if all.len() as u32 >= limit || page >= search.total_pages {
                 break;
             }
             page += 1;
         }
-
         Ok(all)
     }
 
-    pub fn fetch_deck(public_id: &str) -> Result<DeckDetail, Box<dyn std::error::Error>> {
-        let client = Self::client();
-        let url = format!("https://api.moxfield.com/v3/decks/all/{public_id}");
-
-        let resp = Self::build_req(&client, &url)?.send()?;
-        let raw: RawDeckDetail = resp.json()?;
+    pub fn fetch_deck(public_id: &str, wait: Option<&dyn Fn(Duration)>) -> Result<share::DeckDetail, Box<dyn Error>> {
+        let resp = Self::send_with_retry(
+            &Self::client(),
+            &format!("https://api.moxfield.com/v3/decks/all/{public_id}"),
+            wait,
+        )?;
+        let status = resp.status();
+        if status != 200 {
+            let text = resp.text().unwrap_or_default();
+            return Err(format!("Moxfield API error {status} fetching deck '{public_id}': {text:.200}").into());
+        }
+        let raw: MoxRawDeckDetail = resp.json()?;
 
         let mut cards = Vec::new();
         for (_key, entry) in &raw.boards.commanders.cards {
-            cards.push(DeckCard {
+            cards.push(share::DeckCard {
                 name: entry.card.name.clone(),
                 set: entry.card.set.to_uppercase(),
-                cn: crate::card::clean_collector_number(&entry.card.collector_number),
+                cn: clean_collector_number(&entry.card.collector_number),
                 quantity: entry.quantity,
             });
         }
         for (_key, entry) in &raw.boards.companions.cards {
-            cards.push(DeckCard {
+            cards.push(share::DeckCard {
                 name: entry.card.name.clone(),
                 set: entry.card.set.to_uppercase(),
-                cn: crate::card::clean_collector_number(&entry.card.collector_number),
+                cn: clean_collector_number(&entry.card.collector_number),
                 quantity: entry.quantity,
             });
         }
         for (_key, entry) in &raw.boards.mainboard.cards {
-            cards.push(DeckCard {
+            cards.push(share::DeckCard {
                 name: entry.card.name.clone(),
                 set: entry.card.set.to_uppercase(),
-                cn: crate::card::clean_collector_number(&entry.card.collector_number),
+                cn: clean_collector_number(&entry.card.collector_number),
                 quantity: entry.quantity,
             });
         }
@@ -451,16 +454,16 @@ impl MoxfieldAPI {
             .or_else(|| raw.authors.first().cloned())
             .map(|a| a.user_name)
             .unwrap_or_default();
-
-        Ok(DeckDetail {
+        Ok(share::DeckDetail {
             id: raw.id,
             name: raw.name,
             description: raw.description,
-            format: MoxfieldFormat::from_str(&raw.format),
+            format: MoxfieldFormat::from_str(&raw.format).to_string(),
             view_count: raw.view_count,
             owner,
             created_at: raw.created_at_utc,
             updated_at: raw.last_updated_at_utc,
+            source: DeckSource::Moxfield,
             cards,
         })
     }

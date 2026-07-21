@@ -1,14 +1,15 @@
 #![allow(dead_code)]
 
+use std::fmt::{self, Display, Formatter};
 use serde::{Deserialize, Deserializer};
-use std::fmt;
 
-fn null_as_empty<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let opt: Option<String> = Option::deserialize(deserializer)?;
-    Ok(opt.unwrap_or_default())
+use crate::card::clean_collector_number;
+use crate::share;
+use crate::share::DeckSource;
+
+fn null_as_empty<'de, D>(d: D) -> Result<String, D::Error>
+where D: Deserializer<'de> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Deserialize)]
@@ -40,35 +41,32 @@ struct DeltaEmbed {
 pub struct DeltaText(String);
 
 impl<'de> Deserialize<'de> for DeltaText {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let raw = String::deserialize(deserializer)?;
+    fn deserialize<D>(d: D) -> Result<Self, D::Error>
+    where D: Deserializer<'de> {
+        let raw = String::deserialize(d)?;
         let Ok(delta) = serde_json::from_str::<Delta>(&raw) else {
-            return Ok(DeltaText(raw));
+            return Ok(DeltaText(raw))
         };
-        let text = delta
+        let text: String = delta
             .ops
             .into_iter()
             .filter_map(|op| match op.insert {
                 DeltaInsert::Text(s) => Some(s),
                 _ => None,
             })
-            .collect::<String>();
+            .collect();
         Ok(DeltaText(text.trim().to_owned()))
     }
 }
 
-impl fmt::Display for DeltaText {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for DeltaText {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
 const BASE_URL: &str = "https://archidekt.com/api/decks/v3/";
 
-// ── Enums ───────────────────────────────────────────────────────────
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeckFormat {
     Standard,
@@ -142,8 +140,8 @@ impl DeckFormat {
     }
 }
 
-impl fmt::Display for DeckFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for DeckFormat {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Standard => write!(f, "Standard"),
             Self::Modern => write!(f, "Modern"),
@@ -163,12 +161,9 @@ impl fmt::Display for DeckFormat {
 }
 
 impl<'de> Deserialize<'de> for DeckFormat {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let id = i32::deserialize(deserializer)?;
-        Ok(Self::from_id(id))
+    fn deserialize<D>(d: D) -> Result<Self, D::Error>
+    where D: Deserializer<'de> {
+        Ok(Self::from_id(i32::deserialize(d)?))
     }
 }
 
@@ -193,8 +188,8 @@ impl OrderBy {
     }
 }
 
-impl fmt::Display for OrderBy {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for OrderBy {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
@@ -231,8 +226,8 @@ impl EdhBracket {
     }
 }
 
-impl fmt::Display for EdhBracket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for EdhBracket {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::Low => write!(f, "Low (1)"),
             Self::Mid => write!(f, "Mid (2)"),
@@ -243,7 +238,7 @@ impl fmt::Display for EdhBracket {
     }
 }
 
-// ── List-response types (find_decks) ────────────────────────────────
+// raw API types (private — never exported)
 
 #[derive(Debug, Deserialize)]
 pub struct Owner {
@@ -282,7 +277,7 @@ pub struct Tag {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct Deck {
+pub struct ArchDeck {
     pub id: i64,
     pub name: String,
     pub size: i32,
@@ -325,27 +320,30 @@ pub struct Deck {
     pub contest: Option<String>,
 }
 
-impl fmt::Display for Deck {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ArchDeck {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "#{} {} [{}] size={} views={} by {}",
-            self.id, self.name, self.deck_format, self.size, self.view_count, self.owner.username,
+            self.id,
+            self.name,
+            self.deck_format,
+            self.size,
+            self.view_count,
+            self.owner.username,
         )
     }
 }
 
 #[derive(Debug, Deserialize)]
-pub struct DeckListResponse {
+pub struct ArchDeckListResponse {
     pub count: i64,
     pub next: Option<String>,
-    pub results: Vec<Deck>,
+    pub results: Vec<ArchDeck>,
 }
 
-// ── Single-deck response types (fetch_deck) ─────────────────────────
-
 #[derive(Debug, Deserialize)]
-pub struct DeckDetail {
+pub struct ArchDeckDetail {
     pub id: i64,
     pub name: String,
     #[serde(rename = "createdAt")]
@@ -392,20 +390,19 @@ pub struct DeckDetail {
     #[serde(rename = "cardPackage")]
     pub card_package: Option<serde_json::Value>,
     #[serde(default)]
-    pub cards: Vec<DeckCard>,
+    pub cards: Vec<ArchDeckCard>,
     #[serde(rename = "customCards", default)]
     pub custom_cards: Vec<serde_json::Value>,
     #[serde(rename = "intentionallySkippedCardData", default)]
     pub intentionally_skipped_card_data: bool,
 }
 
-impl fmt::Display for DeckDetail {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let desc = &self.description.0;
-        let short = if desc.len() > 80 {
-            format!("{}...", &desc[..80])
+impl Display for ArchDeckDetail {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let short = if self.description.0.len() > 80 {
+            format!("{}...", &self.description.0[..80])
         } else {
-            desc.clone()
+            self.description.0.clone()
         };
         write!(
             f,
@@ -417,12 +414,6 @@ impl fmt::Display for DeckDetail {
             self.view_count,
             self.owner.username,
         )
-    }
-}
-
-impl DeckDetail {
-    pub fn card_entries(&self) -> Vec<crate::card::CardEntry> {
-        self.cards.iter().map(crate::card::CardEntry::from).collect()
     }
 }
 
@@ -453,7 +444,7 @@ pub struct Category {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct DeckCard {
+pub struct ArchDeckCard {
     pub id: i64,
     #[serde(default)]
     pub categories: Option<Vec<String>>,
@@ -474,11 +465,11 @@ pub struct DeckCard {
     #[serde(rename = "deletedAt")]
     pub deleted_at: Option<String>,
     pub notes: Option<String>,
-    pub card: Card,
+    pub card: ArchCard,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct Card {
+pub struct ArchCard {
     pub id: i64,
     pub artist: String,
     #[serde(rename = "tcgProductId")]
@@ -509,7 +500,7 @@ pub struct Card {
     pub released_at: Option<String>,
     #[serde(rename = "contentWarning")]
     pub content_warning: bool,
-    pub edition: Edition,
+    pub edition: ArchEdition,
     #[serde(default)]
     pub flavor: String,
     #[serde(default)]
@@ -519,11 +510,11 @@ pub struct Card {
     #[serde(rename = "scryfallImageHash", default)]
     pub scryfall_image_hash: Option<String>,
     #[serde(rename = "oracleCard")]
-    pub oracle_card: OracleCard,
+    pub oracle_card: ArchOracleCard,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct Edition {
+pub struct ArchEdition {
     #[serde(rename = "editioncode")]
     pub code: String,
     #[serde(rename = "editionname")]
@@ -537,7 +528,7 @@ pub struct Edition {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct OracleCard {
+pub struct ArchOracleCard {
     pub id: i64,
     pub cmc: f64,
     #[serde(rename = "colorIdentity", default)]
@@ -550,11 +541,11 @@ pub struct OracleCard {
     pub faces: Vec<serde_json::Value>,
     pub layout: String,
     pub uid: String,
-    pub legalities: Legalities,
+    pub legalities: ArchLegalities,
     #[serde(rename = "manaCost", default)]
     pub mana_cost: String,
     #[serde(rename = "manaProduction", default)]
-    pub mana_production: ManaProduction,
+    pub mana_production: ArchManaProduction,
     pub name: String,
     #[serde(default)]
     pub power: String,
@@ -571,7 +562,6 @@ pub struct OracleCard {
     pub tokens: Vec<serde_json::Value>,
     #[serde(default)]
     pub toughness: String,
-    #[serde(default)]
     pub types: Vec<String>,
     pub loyalty: Option<String>,
     #[serde(rename = "canlanderPoints")]
@@ -600,7 +590,7 @@ pub struct OracleCard {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct Legalities {
+pub struct ArchLegalities {
     #[serde(default)]
     pub alchemy: String,
     #[serde(default)]
@@ -653,7 +643,7 @@ pub struct Legalities {
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub struct ManaProduction {
+pub struct ArchManaProduction {
     #[serde(rename = "W")]
     pub w: Option<i32>,
     #[serde(rename = "U")]
@@ -667,8 +657,6 @@ pub struct ManaProduction {
     #[serde(rename = "C")]
     pub c: Option<i32>,
 }
-
-// ── API client ──────────────────────────────────────────────────────
 
 pub struct DeckQuery {
     pub card_name: Option<String>,
@@ -693,7 +681,7 @@ impl Default for DeckQuery {
 pub struct ArchidektAPI;
 
 impl ArchidektAPI {
-    pub fn find_decks(query: &DeckQuery) -> Result<Vec<Deck>, Box<dyn std::error::Error>> {
+    pub fn find_decks(query: &DeckQuery) -> Result<Vec<share::DeckSummary>, Box<dyn std::error::Error>> {
         let agent = ureq::Agent::new_with_defaults();
         let mut url = BASE_URL.to_owned();
         let mut decks = Vec::new();
@@ -721,35 +709,66 @@ impl ArchidektAPI {
                 .call()?
                 .body_mut()
                 .read_to_string()?;
-
-            let page: DeckListResponse = serde_json::from_str(&body)?;
+            let page: ArchDeckListResponse = serde_json::from_str(&body)?;
             let remaining = limit - decks.len();
             if remaining == 0 || page.results.is_empty() {
                 break;
             }
-            decks.extend(page.results.into_iter().take(remaining));
+            decks.extend(
+                page.results
+                    .into_iter()
+                    .take(remaining)
+                    .map(|d| share::DeckSummary {
+                        id: d.id.to_string(),
+                        name: d.name,
+                        format: d.deck_format.to_string(),
+                        size: d.size as u32,
+                        view_count: d.view_count as u32,
+                        owner: d.owner.username,
+                        created_at: d.created_at,
+                        updated_at: d.updated_at,
+                        public_url: format!("https://archidekt.com/decks/{}", d.id),
+                    }),
+            );
 
             match page.next {
                 Some(next_url) if decks.len() < limit => url = next_url,
                 _ => break,
             }
         }
-
         Ok(decks)
     }
 
-    pub fn fetch_deck(id: i64) -> Result<DeckDetail, Box<dyn std::error::Error>> {
-        let url = format!("https://archidekt.com/api/decks/{id}/");
-        let agent = ureq::Agent::new_with_defaults();
-
-        let body = agent
-            .get(&url)
+    pub fn fetch_deck(id: i64) -> Result<share::DeckDetail, Box<dyn std::error::Error>> {
+        let body = ureq::Agent::new_with_defaults()
+            .get(&format!("https://archidekt.com/api/decks/{id}/"))
             .header("Accept", "application/json")
             .call()?
             .body_mut()
             .read_to_string()?;
+        let deck: ArchDeckDetail = serde_json::from_str(&body)?;
+        let cards: Vec<share::DeckCard> = deck
+            .cards
+            .iter()
+            .map(|c| share::DeckCard {
+                name: c.card.oracle_card.name.clone(),
+                set: c.card.edition.code.to_uppercase(),
+                cn: clean_collector_number(&c.card.collector_number),
+                quantity: c.quantity.max(0) as u32,
+            })
+            .collect();
 
-        let deck: DeckDetail = serde_json::from_str(&body)?;
-        Ok(deck)
+        Ok(share::DeckDetail {
+            id: deck.id.to_string(),
+            name: deck.name,
+            description: deck.description.to_string(),
+            format: deck.deck_format.to_string(),
+            view_count: deck.view_count as u32,
+            owner: deck.owner.username,
+            created_at: deck.created_at,
+            updated_at: deck.updated_at,
+            source: DeckSource::Arch,
+            cards,
+        })
     }
 }

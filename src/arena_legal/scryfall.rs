@@ -203,6 +203,13 @@ fn ymd_from_days(mut days: i64) -> (i64, i64, i64) {
     (y, m, d)
 }
 
+fn is_usable(card: &ScryfallCardEntry) -> bool {
+    !card.type_line.contains("Token")
+        && !card.type_line.contains("Attraction")
+        && !card.type_line.contains("Scheme")
+        && !card.type_line.contains("Vanguard")
+}
+
 fn load_from_cache(
     path: &PathBuf,
 ) -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn std::error::Error>> {
@@ -216,8 +223,10 @@ fn load_from_cache(
             continue;
         }
         if let Ok(card) = serde_json::from_str::<ScryfallCardEntry>(&line) {
-            let key = normalize_card_name(&card.name);
-            cards.insert(key, card);
+            if is_usable(&card) {
+                let key = normalize_card_name(&card.name);
+                cards.insert(key, card);
+            }
         }
     }
 
@@ -294,18 +303,22 @@ fn download_and_cache() -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn st
                 continue;
             }
             if let Ok(card) = serde_json::from_str::<ScryfallCardEntry>(line) {
-                let key = normalize_card_name(&card.name);
-                cards.insert(key, card);
-                count += 1;
+                if is_usable(&card) {
+                    let key = normalize_card_name(&card.name);
+                    cards.insert(key, card);
+                    count += 1;
+                }
             }
         }
     } else {
         // Plain JSON: a JSON array of card objects
         let arr: Vec<ScryfallCardEntry> = serde_json::from_str(&content)?;
         for card in arr {
-            let key = normalize_card_name(&card.name);
-            cards.insert(key, card);
-            count += 1;
+            if is_usable(&card) {
+                let key = normalize_card_name(&card.name);
+                cards.insert(key, card);
+                count += 1;
+            }
         }
     }
 
