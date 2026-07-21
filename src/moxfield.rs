@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
 use serde::Deserialize;
@@ -152,6 +152,21 @@ impl Display for MoxfieldFormat {
     }
 }
 
+
+#[derive(Debug, Deserialize)]
+struct CardSearchResponse {
+    #[serde(rename = "hasMore")]
+    has_more: bool,
+    #[serde(rename = "totalCards")]
+    total_cards: u64,
+    data: Vec<CardSearchEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CardSearchEntry {
+    id: String,
+    name: String,
+}
 
 #[derive(Debug, Deserialize)]
 struct MoxSearchResponse {
@@ -367,16 +382,14 @@ impl MoxfieldAPI {
         unreachable!()
     }
 
-    fn card_id_cache() -> &'static Mutex<HashMap<String, String>> {
-        static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-        CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-    }
-
     pub fn card_name_to_id(name: &str, wait: Option<&dyn Fn(Duration)>) -> Result<Option<String>, Box<dyn Error>> {
+        static CARD_ID_CACHE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
         let name = name.trim();
-        if let Some(id) = Self::card_id_cache().lock().unwrap().get(name) {
+        if let Some(id) = CARD_ID_CACHE.lock().unwrap().get(name) {
             return Ok(Some(id.clone()));
         }
+
         let resp = Self::send_with_retry(
             &Self::client(),
             &format!(
@@ -390,18 +403,16 @@ impl MoxfieldAPI {
             let text = resp.text().unwrap_or_default();
             return Err(format!("Moxfield API error {status} on card search '{name}': {text:.200}").into());
         }
-        let body: serde_json::Value = resp.json()?;
+        let body: CardSearchResponse = resp.json()?;
+        dbg!(&body);
         let lower = name.to_lowercase();
-        let id = body["data"]
-            .as_array()
-            .and_then(|arr: &Vec<serde_json::Value>| {
-                arr.iter().find(|entry: &&serde_json::Value| {
-                    entry["name"].as_str().map(|n: &str| n.to_lowercase() == lower).unwrap_or(false)
-                })
-            })
-            .and_then(|entry: &serde_json::Value| entry["id"].as_str().map(|s: &str| s.to_owned()));
+        let id = body
+            .data
+            .into_iter()
+            .find(|entry| entry.name.to_lowercase() == lower)
+            .map(|entry| entry.id);
         if let Some(ref id) = id {
-            Self::card_id_cache().lock().unwrap().insert(name.to_owned(), id.clone());
+            CARD_ID_CACHE.lock().unwrap().insert(name.to_owned(), id.clone());
         }
         Ok(id)
     }
