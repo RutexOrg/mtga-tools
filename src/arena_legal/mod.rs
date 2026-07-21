@@ -8,7 +8,8 @@ use std::fmt;
 
 // ── Formats ──────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display)]
+#[strum(serialize_all = "PascalCase")]
 pub enum ArenaFormat {
     Standard,
     Alchemy,
@@ -16,6 +17,7 @@ pub enum ArenaFormat {
     Pioneer,
     Timeless,
     Brawl,
+    #[strum(serialize = "Standard Brawl")]
     StandardBrawl,
 }
 
@@ -45,41 +47,17 @@ impl ArenaFormat {
     }
 }
 
-impl fmt::Display for ArenaFormat {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Standard => write!(f, "Standard"),
-            Self::Alchemy => write!(f, "Alchemy"),
-            Self::Historic => write!(f, "Historic"),
-            Self::Pioneer => write!(f, "Pioneer"),
-            Self::Timeless => write!(f, "Timeless"),
-            Self::Brawl => write!(f, "Brawl"),
-            Self::StandardBrawl => write!(f, "Standard Brawl"),
-        }
-    }
-}
-
 // ── Legality Status ──────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, strum::Display)]
 pub enum LegalityStatus {
     Legal,
+    #[strum(serialize = "Not Legal")]
     NotLegal,
     Restricted,
     Banned,
+    #[strum(serialize = "Not Found")]
     NotFound,
-}
-
-impl fmt::Display for LegalityStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Legal => write!(f, "Legal"),
-            Self::NotLegal => write!(f, "Not Legal"),
-            Self::Restricted => write!(f, "Restricted"),
-            Self::Banned => write!(f, "Banned"),
-            Self::NotFound => write!(f, "Not Found"),
-        }
-    }
 }
 
 // ── Card Check ───────────────────────────────────────────────────────────────

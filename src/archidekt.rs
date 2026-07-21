@@ -167,7 +167,8 @@ impl<'de> Deserialize<'de> for DeckFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+#[strum(serialize_all = "camelCase")]
 pub enum OrderBy {
     CreatedAt,
     UpdatedAt,
@@ -185,12 +186,6 @@ impl OrderBy {
             Self::Size => "size",
             Self::ViewCount => "viewCount",
         }
-    }
-}
-
-impl Display for OrderBy {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
     }
 }
 

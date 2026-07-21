@@ -1,18 +1,10 @@
 use std::fmt::{self, Display, Formatter};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, strum::Display)]
+#[strum(serialize_all = "PascalCase")]
 pub enum DeckSource {
     Arch,
     Moxfield,
-}
-
-impl Display for DeckSource {
-    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Arch => write!(f, "Arch"),
-            Self::Moxfield => write!(f, "Moxfield"),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]

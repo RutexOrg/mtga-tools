@@ -33,7 +33,7 @@ fn moxfield_version() -> String {
     format!("{year}.{month:02}.{day:02}.1")
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, strum::Display)]
 pub enum SortDirection {
     Ascending,
     Descending,
@@ -48,16 +48,7 @@ impl SortDirection {
     }
 }
 
-impl std::fmt::Display for SortDirection {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Ascending => write!(f, "Ascending"),
-            Self::Descending => write!(f, "Descending"),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, strum::Display)]
 pub enum SortType {
     Colors,
     Format,
@@ -81,21 +72,6 @@ impl SortType {
             "likes" => Self::Likes,
             "comments" => Self::Comments,
             _ => Self::Updated,
-        }
-    }
-}
-
-impl std::fmt::Display for SortType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Colors => write!(f, "Colors"),
-            Self::Format => write!(f, "Format"),
-            Self::DeckBracket => write!(f, "DeckBracket"),
-            Self::Updated => write!(f, "Updated"),
-            Self::Created => write!(f, "Created"),
-            Self::Views => write!(f, "Views"),
-            Self::Likes => write!(f, "Likes"),
-            Self::Comments => write!(f, "Comments"),
         }
     }
 }
