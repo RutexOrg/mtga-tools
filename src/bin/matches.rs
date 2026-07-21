@@ -8,6 +8,9 @@ use mtga_tools::arena_legal::{ArenaFormat, ArenaLegal, LegalityStatus};
 use mtga_tools::card::CardEntry;
 use mtga_tools::db::Db;
 
+use unicode_normalization::UnicodeNormalization;
+
+
 const COLLECTION_PATH: &str = r"C:\dev\mtga-collection-extractor\data\output\mtga_collection.json";
 
 #[derive(Parser)]
@@ -33,6 +36,8 @@ enum Command {
         card: Vec<String>,
         #[arg(long)]
         allow_errors: bool,
+        #[arg(long)]
+        skip_arena: bool,
     },
     Show {
         provider_id: String,
@@ -62,7 +67,6 @@ fn normalize_name(name: &str) -> String {
     name = name.replace('\u{2013}', "-");
 
     // Strip diacritics via NFD decomposition
-    use unicode_normalization::UnicodeNormalization;
     let stripped: String = name.nfd().filter(|c| !('\u{0300}'..='\u{036f}').contains(c)).collect();
     name = stripped;
 
@@ -158,7 +162,7 @@ fn is_mana_deck(m: &DeckMatch) -> bool {
     m.unique_names > 0 && (m.total as f64 / m.unique_names as f64) >= 6.0 && m.total >= 60
 }
 
-fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<String>, card_filters: &[String], allow_errors: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<String>, card_filters: &[String], allow_errors: bool, skip_arena: bool) -> Result<(), Box<dyn std::error::Error>> {
     let (set_cn, by_name) = load_collection()?;
 
     let decks = db.get_all_decks()?;
@@ -218,77 +222,94 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
     candidates.retain(|m| m.ratio() >= min);
 
     let count = candidates.len();
-    eprintln!("{} decks match, checking Arena formats...", count);
 
-    // Pass 2: arena compat on filtered set only
-    let arena_engine = ArenaLegal::load(false)?;
-    let arena_formats = [ArenaFormat::Historic, ArenaFormat::Timeless, ArenaFormat::Brawl];
-
-    let matches: Vec<DeckMatch> = candidates.par_iter().map(|c| {
-        let cards = cards_by_deck.get(&c.provider_id).unwrap();
-        let deck_cards: Vec<(String, u32)> = cards.iter()
-            .map(|c| (c.name.clone(), c.count))
-            .collect();
-
-        // Check each format, collect per-format legality and per-card worst status
-        use std::collections::HashMap;
-        // card_name → (count, worst_legality, available_on_arena)
-        let mut card_worst: HashMap<String, (u32, LegalityStatus, bool)> = HashMap::new();
-
-        let mut historic_legal = true;
-        let mut timeless_legal = true;
-        let mut brawl_legal = true;
-
-        for (fmt_idx, fmt) in arena_formats.iter().enumerate() {
-            let result = arena_engine.check_deck(&deck_cards, *fmt);
-            let fully_legal = matches!(result.validity, mtga_tools::arena_legal::Validity::FullyLegal);
-            match fmt_idx {
-                0 => historic_legal = fully_legal,
-                1 => timeless_legal = fully_legal,
-                2 => brawl_legal = fully_legal,
-                _ => {}
+    let matches: Vec<DeckMatch> = if skip_arena {
+        eprintln!("{} decks match (Arena legality check skipped)", count);
+        candidates.into_iter().map(|c| {
+            DeckMatch {
+                provider_id: c.provider_id,
+                name: c.name,
+                format: c.format,
+                url: c.url,
+                owned: c.owned,
+                total: c.total,
+                unique_names: c.unique_names,
+                arena: ArenaCompat { historic_legal: true, timeless_legal: true, brawl_legal: true, not_in_arena: 0, banned: 0, not_legal: 0 },
             }
-            for check in &result.card_checks {
-                let entry = card_worst.entry(check.name.clone()).or_insert((check.count, check.legality.clone(), check.available_on_arena));
-                // Take worse: Banned > NotFound > NotLegal > Legal
-                let worse = match (&entry.1, &check.legality) {
-                    (_, LegalityStatus::Banned) => LegalityStatus::Banned,
-                    (LegalityStatus::Banned, _) => LegalityStatus::Banned,
-                    (_, LegalityStatus::NotFound) => LegalityStatus::NotFound,
-                    (LegalityStatus::NotFound, _) => LegalityStatus::NotFound,
-                    (_, LegalityStatus::NotLegal) => LegalityStatus::NotLegal,
-                    (LegalityStatus::NotLegal, _) => LegalityStatus::NotLegal,
-                    _ => LegalityStatus::Legal,
-                };
-                entry.1 = worse;
-                entry.2 = entry.2 && check.available_on_arena;
-            }
-        }
+        }).collect()
+    } else {
+        eprintln!("{} decks match, checking Arena formats...", count);
 
-        let mut not_in_arena = 0u32;
-        let mut banned = 0u32;
-        let mut not_legal = 0u32;
-        for (_, status, available) in card_worst.values() {
-            match status {
-                LegalityStatus::NotFound => not_in_arena += 1,
-                LegalityStatus::NotLegal if !available => not_in_arena += 1,
-                LegalityStatus::NotLegal => not_legal += 1,
-                LegalityStatus::Banned => banned += 1,
-                _ => {}
-            }
-        }
+        // Pass 2: arena compat on filtered set only
+        let arena_engine = ArenaLegal::load(false)?;
+        let arena_formats = [ArenaFormat::Historic, ArenaFormat::Timeless, ArenaFormat::Brawl];
 
-        DeckMatch {
-            provider_id: c.provider_id.clone(),
-            name: c.name.clone(),
-            format: c.format.clone(),
-            url: c.url.clone(),
-            owned: c.owned,
-            total: c.total,
-            unique_names: c.unique_names,
-            arena: ArenaCompat { historic_legal, timeless_legal, brawl_legal, not_in_arena, banned, not_legal },
-        }
-    }).collect();
+        candidates.par_iter().map(|c| {
+            let cards = cards_by_deck.get(&c.provider_id).unwrap();
+            let deck_cards: Vec<(String, u32)> = cards.iter()
+                .map(|c| (c.name.clone(), c.count))
+                .collect();
+
+            // Check each format, collect per-format legality and per-card worst status
+            use std::collections::HashMap;
+            // card_name → (count, worst_legality, available_on_arena)
+            let mut card_worst: HashMap<String, (u32, LegalityStatus, bool)> = HashMap::new();
+
+            let mut historic_legal = true;
+            let mut timeless_legal = true;
+            let mut brawl_legal = true;
+
+            for (fmt_idx, fmt) in arena_formats.iter().enumerate() {
+                let result = arena_engine.check_deck(&deck_cards, *fmt);
+                let fully_legal = matches!(result.validity, mtga_tools::arena_legal::Validity::FullyLegal);
+                match fmt_idx {
+                    0 => historic_legal = fully_legal,
+                    1 => timeless_legal = fully_legal,
+                    2 => brawl_legal = fully_legal,
+                    _ => {}
+                }
+                for check in &result.card_checks {
+                    let entry = card_worst.entry(check.name.clone()).or_insert((check.count, check.legality.clone(), check.available_on_arena));
+                    // Take worse: Banned > NotFound > NotLegal > Legal
+                    let worse = match (&entry.1, &check.legality) {
+                        (_, LegalityStatus::Banned) => LegalityStatus::Banned,
+                        (LegalityStatus::Banned, _) => LegalityStatus::Banned,
+                        (_, LegalityStatus::NotFound) => LegalityStatus::NotFound,
+                        (LegalityStatus::NotFound, _) => LegalityStatus::NotFound,
+                        (_, LegalityStatus::NotLegal) => LegalityStatus::NotLegal,
+                        (LegalityStatus::NotLegal, _) => LegalityStatus::NotLegal,
+                        _ => LegalityStatus::Legal,
+                    };
+                    entry.1 = worse;
+                    entry.2 = entry.2 && check.available_on_arena;
+                }
+            }
+
+            let mut not_in_arena = 0u32;
+            let mut banned = 0u32;
+            let mut not_legal = 0u32;
+            for (_, status, available) in card_worst.values() {
+                match status {
+                    LegalityStatus::NotFound => not_in_arena += 1,
+                    LegalityStatus::NotLegal if !available => not_in_arena += 1,
+                    LegalityStatus::NotLegal => not_legal += 1,
+                    LegalityStatus::Banned => banned += 1,
+                    _ => {}
+                }
+            }
+
+            DeckMatch {
+                provider_id: c.provider_id.clone(),
+                name: c.name.clone(),
+                format: c.format.clone(),
+                url: c.url.clone(),
+                owned: c.owned,
+                total: c.total,
+                unique_names: c.unique_names,
+                arena: ArenaCompat { historic_legal, timeless_legal, brawl_legal, not_in_arena, banned, not_legal },
+            }
+        }).collect()
+    };
 
     let has_errors = |m: &DeckMatch| m.arena.not_in_arena > 0 || m.arena.banned > 0 || m.arena.not_legal > 0;
     let matches: Vec<_> = if allow_errors { matches } else { matches.into_iter().filter(|m| !has_errors(m)).collect() };
@@ -363,7 +384,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Db::open_readonly(&cli.db)?;
 
     match cli.command {
-        Command::List { min, min_size, name, card, allow_errors } => list_matches(&db, min, min_size, &name, &card, allow_errors),
+        Command::List { min, min_size, name, card, allow_errors, skip_arena } => list_matches(&db, min, min_size, &name, &card, allow_errors, skip_arena),
         Command::Show { provider_id } => show_deck(&db, &provider_id),
     }
 }
