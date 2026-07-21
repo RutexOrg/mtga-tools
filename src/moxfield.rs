@@ -34,6 +34,73 @@ fn moxfield_version() -> String {
     format!("{year}.{month:02}.{day:02}.1")
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum SortDirection {
+    Ascending,
+    Descending,
+}
+
+impl SortDirection {
+    pub fn from_str(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "asc" | "ascending" => Self::Ascending,
+            _ => Self::Descending,
+        }
+    }
+}
+
+impl std::fmt::Display for SortDirection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ascending => write!(f, "Ascending"),
+            Self::Descending => write!(f, "Descending"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum SortType {
+    Colors,
+    Format,
+    DeckBracket,
+    Updated,
+    Created,
+    Views,
+    Likes,
+    Comments,
+}
+
+impl SortType {
+    pub fn from_str(s: &str) -> Self {
+        match s.to_lowercase().as_str() {
+            "colors" => Self::Colors,
+            "format" => Self::Format,
+            "deckbracket" | "deck_bracket" => Self::DeckBracket,
+            "updated" => Self::Updated,
+            "created" => Self::Created,
+            "views" => Self::Views,
+            "likes" => Self::Likes,
+            "comments" => Self::Comments,
+            _ => Self::Updated,
+        }
+    }
+}
+
+impl std::fmt::Display for SortType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Colors => write!(f, "Colors"),
+            Self::Format => write!(f, "Format"),
+            Self::DeckBracket => write!(f, "DeckBracket"),
+            Self::Updated => write!(f, "Updated"),
+            Self::Created => write!(f, "Created"),
+            Self::Views => write!(f, "Views"),
+            Self::Likes => write!(f, "Likes"),
+            Self::Comments => write!(f, "Comments"),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum MoxfieldFormat {
     Standard,
@@ -210,6 +277,8 @@ pub struct MoxfieldQuery {
     pub commander_card_id: Option<String>,
     pub card_id: Option<String>,
     pub limit: Option<u32>,
+    pub sort_type: SortType,
+    pub sort_direction: SortDirection,
 }
 
 impl Default for MoxfieldQuery {
@@ -223,6 +292,8 @@ impl Default for MoxfieldQuery {
             commander_card_id: None,
             card_id: None,
             limit: None,
+            sort_type: SortType::Updated,
+            sort_direction: SortDirection::Descending,
         }
     }
 }
@@ -353,7 +424,7 @@ impl MoxfieldAPI {
         loop {
             page_delay();
             let mut url = format!(
-                "https://api2.moxfield.com/v2/decks/search-sfw?pageNumber={page}&pageSize={PAGE_SIZE}&sortType=Updated&sortDirection=Descending"
+                "https://api2.moxfield.com/v2/decks/search?pageNumber={page}&pageSize={PAGE_SIZE}&sortType={}&sortDirection={}", query.sort_type, query.sort_direction
             );
             if let Some(ref v) = query.filter {
                 url += &format!("&filter={}", urlencoding::encode(v));
