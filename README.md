@@ -9,3 +9,4 @@ todo:
 3. fix 1/1 
 6. endpoint for fetchign random decks
 7. params to find in fetched decks by --name-- and by containing cards 
+8. export local saved cards into sqlite and move comparison to it?
