@@ -90,16 +90,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let db = Db::open(&cli.db)?;
 
-
-    let t: (String, QueryType) = match &cli.name {
-        Some(name) => ( name.to_string(), QueryType::Name ),
-        None => match &cli.card_name {
-            Some(card_name) => (card_name.to_string(), QueryType::Card),
-            None => panic!("Cannot save"),
-        }
-    };
-
-    db.upsert(&t.0, &t.1)?;
+    if let Some(t) = cli.name.as_deref()
+        .map(|name| (name.to_string(), QueryType::Name))
+        .or_else(|| cli.card_name.as_deref().map(|card_name| (card_name.to_string(), QueryType::Card))) 
+    {
+        db.upsert(&t.0, &t.1)?;
+    } else {
+        println!("Empty request, not saving...");
+    }
 
 
     match cli.source {
