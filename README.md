@@ -5,6 +5,15 @@ My personal scripts to download decks from archidekt & moxfield.
 1. cargo run --bin search -- "..." --limit ... --format ... --source ... ...
 2. cargo run --bin matches -- list --min 0.8
 
+# API Limits
+
+## Moxfield: 
+~1req / s, 10000 decks API limit
+
+## Archidekt
+3000 Decks per search
+
+
 # Todo: 
 1. config 
 2. specify import extractor json file + config
