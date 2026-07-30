@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display, Formatter};
 
 #[derive(Debug, Clone, strum::Display)]
@@ -7,7 +8,7 @@ pub enum DeckSource {
     Moxfield,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeckSummary {
     pub id: String,
     pub name: String,

@@ -1,14 +1,14 @@
 use std::collections::HashMap;
+use std::sync::mpsc;
+use std::thread;
 
 use clap::{Parser, Subcommand};
 use indicatif::ProgressBar;
 use rayon::prelude::*;
 
 use mtga_tools::arena_legal::{ArenaFormat, ArenaLegal, LegalityStatus};
-use mtga_tools::card::CardEntry;
+use mtga_tools::card::{self, CardEntry};
 use mtga_tools::db::Db;
-
-use unicode_normalization::UnicodeNormalization;
 
 
 const COLLECTION_PATH: &str = r"C:\dev\mtga-collection-extractor\data\output\mtga_collection.json";
@@ -47,36 +47,6 @@ enum Command {
 type SetCnMap = HashMap<(String, String), u32>;
 type NameMap = HashMap<String, u32>;
 
-fn normalize_name(name: &str) -> String {
-    let mut name = name.trim().to_lowercase();
-
-    if name.starts_with("a-") {
-        name = name[2..].trim().to_string();
-    }
-
-    if let Some(pos) = name.rfind('(') {
-        if name.ends_with(')') {
-            name = name[..pos].trim().to_string();
-        }
-    }
-
-    name = name.replace('\u{00e6}', "ae");
-    name = name.replace('\u{2019}', "'");
-    name = name.replace('`', "'");
-    name = name.replace('\u{2014}', "-");
-    name = name.replace('\u{2013}', "-");
-
-    // Strip diacritics via NFD decomposition
-    let stripped: String = name.nfd().filter(|c| !('\u{0300}'..='\u{036f}').contains(c)).collect();
-    name = stripped;
-
-    let cleaned: String = name.chars()
-        .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '\'' || *c == '-')
-        .collect();
-
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn load_collection() -> Result<(SetCnMap, NameMap), Box<dyn std::error::Error>> {
     let data = std::fs::read_to_string(COLLECTION_PATH)?;
     let cards = CardEntry::from_collection_json(&data)?;
@@ -85,7 +55,7 @@ fn load_collection() -> Result<(SetCnMap, NameMap), Box<dyn std::error::Error>> 
     for entry in cards {
         let key = (entry.set.to_uppercase(), entry.cn.clone());
         *set_cn.entry(key).or_insert(0) += entry.count;
-        let norm = normalize_name(&entry.name);
+        let norm = card::normalize_name(&entry.name);
         *by_name.entry(norm).or_insert(0) += entry.count;
     }
     Ok((set_cn, by_name))
@@ -145,16 +115,20 @@ fn format_issues(a: &ArenaCompat) -> Option<String> {
     if parts.is_empty() { None } else { Some(parts.join(", ")) }
 }
 
+fn format_pct(ratio: f64) -> String {
+    format!("{:>4.1}%", ratio * 100.0)
+}
+
 fn print_deck_line(m: &DeckMatch) {
     let green = m.arena.historic_legal;
     let suffix = format_issues(&m.arena).map(|s| format!(" {RED}{s}{RESET}")).unwrap_or_default();
 
     if green {
-        println!("{GREEN}{:>8}{RESET}  {:>5}/{:<5} {:>4.1}%  {} [{}]  {GREEN}{}{RESET}",
-            m.provider_id, m.owned, m.total, m.ratio() * 100.0, m.name, m.format, m.url);
+        println!("{GREEN}{:>22}{RESET}  {:>5}/{:<5} {:>5}  {} [{}]  {GREEN}{}{RESET}",
+            m.provider_id, m.owned, m.total, format_pct(m.ratio()), m.name, m.format, m.url);
     } else {
-        println!("{:>8}  {:>5}/{:<5} {:>4.1}%  {} [{}]  {}{suffix}",
-            m.provider_id, m.owned, m.total, m.ratio() * 100.0, m.name, m.format, m.url);
+        println!("{:>22}  {:>5}/{:<5} {:>5}  {} [{}]  {}{suffix}",
+            m.provider_id, m.owned, m.total, format_pct(m.ratio()), m.name, m.format, m.url);
     }
 }
 
@@ -162,59 +136,149 @@ fn is_mana_deck(m: &DeckMatch) -> bool {
     m.unique_names > 0 && (m.total as f64 / m.unique_names as f64) >= 6.0 && m.total >= 60
 }
 
-fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<String>, card_filters: &[String], allow_errors: bool, skip_arena: bool) -> Result<(), Box<dyn std::error::Error>> {
+#[allow(clippy::too_many_arguments)]
+fn score_deck(
+    provider_id: &str,
+    cards: &[CardEntry],
+    set_cn: &SetCnMap,
+    by_name: &NameMap,
+    norm_cache: &HashMap<String, String>,
+    normalized_card_filters: &[String],
+    name_filter: &Option<String>,
+    min_size: Option<u32>,
+    decks_by_id: &HashMap<&str, &mtga_tools::db::DeckInfo>,
+) -> Option<DeckCandidate> {
+    let deck = decks_by_id.get(provider_id)?;
+
+    if let Some(n) = name_filter {
+        if !deck.name.to_lowercase().contains(&n.to_lowercase()) {
+            return None;
+        }
+    }
+
+    if !normalized_card_filters.is_empty() {
+        for nf in normalized_card_filters {
+            let found = cards.iter().any(|c| {
+                let norm = norm_cache.get(&c.name).map(|s| s.as_str()).unwrap_or(&c.name);
+                norm.contains(nf.as_str())
+            });
+            if !found { return None; }
+        }
+    }
+
+    let total: u32 = cards.iter().map(|c| c.count).fold(0u32, |a, b| a.saturating_add(b));
+    if total < 30 { return None; }
+    if let Some(ms) = min_size {
+        if total < ms { return None; }
+    }
+
+    let unique_names = cards.len() as u32;
+    let url = deck.url();
+    let owned: u32 = cards.iter().map(|c| {
+        let need = c.count;
+        let key = (c.set.clone(), c.cn.clone());
+        let from_set = set_cn.get(&key).copied().unwrap_or(0);
+        let norm = norm_cache.get(&c.name).map(|s| s.as_str()).unwrap_or(&c.name);
+        let from_name = by_name.get(norm).copied().unwrap_or(0);
+        from_set.max(from_name).min(need)
+    }).fold(0u32, |a, b| a.saturating_add(b));
+
+    if total == 0 { return None; }
+
+    Some(DeckCandidate {
+        provider_id: provider_id.to_string(),
+        name: deck.name.clone(),
+        format: deck.format.clone(),
+        url,
+        owned,
+        total,
+        unique_names,
+    })
+}
+
+fn list_matches(db_path: &str, db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<String>, card_filters: &[String], allow_errors: bool, skip_arena: bool) -> Result<(), Box<dyn std::error::Error>> {
     let (set_cn, by_name) = load_collection()?;
 
     let decks = db.get_all_decks()?;
-    let all_cards = db.all_deck_cards()?;
-    let cards_by_deck: HashMap<String, Vec<_>> = all_cards.into_iter().collect();
+    let deck_count = decks.len();
 
-    let normalized_card_filters: Vec<String> = card_filters.iter().map(|c| normalize_name(c)).collect();
+    let norm_cache = db.load_normalized_names()?;
+    let normalized_card_filters: Vec<String> = card_filters.iter().map(|c| card::normalize_name(c)).collect();
 
-    // Pass 1: score all decks (fast, no Scryfall)
-    let pb = ProgressBar::new(decks.len() as u64);
-    pb.set_message("Scanning decks...");
+    // Build deck lookup by provider_id
+    let decks_by_id: HashMap<&str, &mtga_tools::db::DeckInfo> = decks.iter().map(|d| (d.provider_id.as_str(), d)).collect();
 
-    let mut candidates: Vec<DeckCandidate> = decks
-        .par_iter()
-        .filter_map(|deck| {
-            pb.inc(1);
-            if let Some(n) = name_filter {
-                if !deck.name.to_lowercase().contains(&n.to_lowercase()) {
-                    return None;
-                }
-            }
-            let cards = cards_by_deck.get(&deck.provider_id)?;
-            if !normalized_card_filters.is_empty() {
-                let deck_card_names: Vec<String> = cards.iter().map(|c| normalize_name(&c.name)).collect();
-                for nf in &normalized_card_filters {
-                    if !deck_card_names.iter().any(|dn| dn.contains(nf.as_str())) {
-                        return None;
+    // ── Producer: single thread reads SQLite, sends decks through channel ──
+    let (tx, rx) = mpsc::sync_channel::<(String, Vec<CardEntry>)>(100);
+
+    let producer_path = db_path.to_string();
+    let producer = thread::spawn(move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let pdb = Db::open_readonly(&producer_path)?;
+        let mut stmt = pdb.connection().prepare(
+            "SELECT dc.deck_id, c.name, c.\"set\", c.cn, dc.count FROM deck_cards dc
+             JOIN cards c ON c.id = dc.card_id
+             ORDER BY dc.deck_id"
+        )?;
+
+        let rows = stmt.query_map([], |row: &rusqlite::Row<'_>| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i32>(4)?.max(0) as u32,
+            ))
+        })?;
+
+        let mut cur_id = String::new();
+        let mut cur_cards: Vec<CardEntry> = Vec::new();
+
+        for row in rows {
+            let (deck_id, name, set_code, cn, count) = row?;
+            if deck_id == cur_id {
+                cur_cards.push(CardEntry::new(name, set_code, cn, count));
+            } else {
+                if !cur_cards.is_empty() {
+                    let prev_id = std::mem::take(&mut cur_id);
+                    let cards = std::mem::take(&mut cur_cards);
+                    if tx.send((prev_id, cards)).is_err() {
+                        break;
                     }
                 }
+                cur_id = deck_id;
+                cur_cards.push(CardEntry::new(name, set_code, cn, count));
             }
-            let total: u32 = cards.iter().map(|c| c.count).fold(0u32, |a, b| a.saturating_add(b));
-            if total < 30 { return None; }
-            if let Some(ms) = min_size {
-                if total < ms { return None; }
-            }
-            let unique_names = cards.len() as u32;
-            let url = deck.url();
-            let owned: u32 = cards.iter().map(|c| {
-                let need = c.count;
-                let key = (c.set.to_uppercase(), c.cn.clone());
-                let from_set = set_cn.get(&key).copied().unwrap_or(0);
-                let norm = normalize_name(&c.name);
-                let from_name = by_name.get(&norm).copied().unwrap_or(0);
-                from_set.max(from_name).min(need)
-            }).fold(0u32, |a, b| a.saturating_add(b));
-            if total > 0 {
-                Some(DeckCandidate { provider_id: deck.provider_id.clone(), name: deck.name.clone(), format: deck.format.clone(), url, owned, total, unique_names })
-            } else {
-                None
-            }
+        }
+
+        if !cur_cards.is_empty() {
+            tx.send((cur_id, cur_cards)).ok();
+        }
+
+        Ok(())
+    });
+
+    // ── Consumer: rayon par_bridge processes decks in parallel ──
+    let pb = ProgressBar::new(deck_count as u64);
+    pb.set_message("Scanning decks...");
+
+    let mut candidates: Vec<DeckCandidate> = rx.into_iter()
+        .par_bridge()
+        .filter_map(|(deck_id, cards)| {
+            pb.inc(1);
+            score_deck(&deck_id, &cards, &set_cn, &by_name, &norm_cache,
+                       &normalized_card_filters, name_filter, min_size, &decks_by_id)
         })
         .collect();
+
+    // Propagate any producer error
+    match producer.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            let err: Box<dyn std::error::Error> = e;
+            return Err(err);
+        }
+        Err(_) => panic!("producer panicked"),
+    }
 
     pb.finish_with_message("Done");
 
@@ -240,37 +304,39 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
     } else {
         eprintln!("{} decks match, checking Arena formats...", count);
 
-        // Pass 2: arena compat on filtered set only
+        // Load card data for candidates only
+        let candidate_ids: Vec<&str> = candidates.iter().map(|c| c.provider_id.as_str()).collect();
+        let cards_for_arena = db.deck_cards_by_ids(&candidate_ids)?;
+
         let arena_engine = ArenaLegal::load(false)?;
         let arena_formats = [ArenaFormat::Historic, ArenaFormat::Timeless, ArenaFormat::Brawl];
 
+        // Pass 2: single pass checking all 3 formats per card
         candidates.par_iter().map(|c| {
-            let cards = cards_by_deck.get(&c.provider_id).unwrap();
+            let cards = cards_for_arena.get(&c.provider_id).unwrap();
+
+            // Use original names — check::normalize_name inside lookup_card handles its own normalization
             let deck_cards: Vec<(String, u32)> = cards.iter()
                 .map(|c| (c.name.clone(), c.count))
                 .collect();
 
-            // Check each format, collect per-format legality and per-card worst status
-            use std::collections::HashMap;
-            // card_name → (count, worst_legality, available_on_arena)
             let mut card_worst: HashMap<String, (u32, LegalityStatus, bool)> = HashMap::new();
-
             let mut historic_legal = true;
             let mut timeless_legal = true;
             let mut brawl_legal = true;
 
-            for (fmt_idx, fmt) in arena_formats.iter().enumerate() {
-                let result = arena_engine.check_deck(&deck_cards, *fmt);
-                let fully_legal = matches!(result.validity, mtga_tools::arena_legal::Validity::FullyLegal);
-                match fmt_idx {
-                    0 => historic_legal = fully_legal,
-                    1 => timeless_legal = fully_legal,
-                    2 => brawl_legal = fully_legal,
-                    _ => {}
-                }
-                for check in &result.card_checks {
+            for (norm_name, count) in &deck_cards {
+                let checks = arena_engine.check_card_all_formats(norm_name, *count, &arena_formats);
+
+                for (fmt_idx, check) in checks.iter().enumerate() {
+                    match fmt_idx {
+                        0 => historic_legal = historic_legal && matches!(check.legality, LegalityStatus::Legal),
+                        1 => timeless_legal = timeless_legal && matches!(check.legality, LegalityStatus::Legal),
+                        2 => brawl_legal = brawl_legal && matches!(check.legality, LegalityStatus::Legal),
+                        _ => {}
+                    }
+
                     let entry = card_worst.entry(check.name.clone()).or_insert((check.count, check.legality.clone(), check.available_on_arena));
-                    // Take worse: Banned > NotFound > NotLegal > Legal
                     let worse = match (&entry.1, &check.legality) {
                         (_, LegalityStatus::Banned) => LegalityStatus::Banned,
                         (LegalityStatus::Banned, _) => LegalityStatus::Banned,
@@ -318,22 +384,22 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
     let (mana, small): (Vec<_>, Vec<_>) = rest.into_iter().partition(|m| is_mana_deck(m));
 
     println!("Deck matches (>= {:.0}%):\n", min * 100.0);
-    println!("{:>8}  {:>5}/{:<5} {:>5}  {}", "ID", "Own", "Total", "Pct", "Name");
-    println!("{}", "-".repeat(60));
+    println!("{:>22}  {:>5}/{:<5} {:>5}  {}", "ID", "Own", "Total", "Pct", "Name");
+    println!("{}", "-".repeat(80));
     for m in &main {
         print_deck_line(m);
     }
     
     if !mana.is_empty() {
         println!("\nMana-decks (high land count):");
-        println!("{}", "-".repeat(60));
+        println!("{}", "-".repeat(80));
         for m in &mana {
             print_deck_line(m);
         }
     }
     if !small.is_empty() {
         println!("\nSmall decks (< 60 cards):");
-        println!("{}", "-".repeat(60));
+        println!("{}", "-".repeat(80));
         for m in &small {
             print_deck_line(m);
         }
@@ -344,6 +410,7 @@ fn list_matches(db: &Db, min: f64, min_size: Option<u32>, name_filter: &Option<S
 
 fn show_deck(db: &Db, provider_id: &str) -> Result<(), Box<dyn std::error::Error>> {
     let (set_cn, by_name) = load_collection()?;
+    let norm_cache = db.load_normalized_names()?;
     let decks = db.get_all_decks()?;
     let deck = decks.iter().find(|d| d.provider_id == provider_id)
         .ok_or_else(|| format!("Deck {provider_id} not found"))?;
@@ -358,10 +425,10 @@ fn show_deck(db: &Db, provider_id: &str) -> Result<(), Box<dyn std::error::Error
 
     for c in &cards {
         let need = c.count;
-        let key = (c.set.to_uppercase(), c.cn.clone());
+        let key = (c.set.clone(), c.cn.clone());
         let from_set = set_cn.get(&key).copied().unwrap_or(0);
-        let norm = normalize_name(&c.name);
-        let from_name = by_name.get(&norm).copied().unwrap_or(0);
+        let norm = norm_cache.get(&c.name).map(|s| s.as_str()).unwrap_or(&c.name);
+        let from_name = by_name.get(norm).copied().unwrap_or(0);
         let avail = from_set.max(from_name);
         let got = avail.min(need);
         owned_total += got;
@@ -384,7 +451,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = Db::open_readonly(&cli.db)?;
 
     match cli.command {
-        Command::List { min, min_size, name, card, allow_errors, skip_arena } => list_matches(&db, min, min_size, &name, &card, allow_errors, skip_arena),
+        Command::List { min, min_size, name, card, allow_errors, skip_arena } => list_matches(&cli.db, &db, min, min_size, &name, &card, allow_errors, skip_arena),
         Command::Show { provider_id } => show_deck(&db, &provider_id),
     }
 }

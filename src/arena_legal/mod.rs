@@ -212,6 +212,11 @@ impl ArenaLegal {
         check::check_single_card(self, name, 1, format)
     }
 
+    /// Check a card's legality across multiple formats with a single name lookup.
+    pub fn check_card_all_formats(&self, name: &str, count: u32, formats: &[ArenaFormat]) -> Vec<CardCheck> {
+        check::check_card_all_formats(self, name, count, formats)
+    }
+
     /// Look up a card by name (normalized). Returns None if not found.
     pub fn lookup(&self, name: &str) -> Option<&scryfall::ScryfallCardEntry> {
         let normalized = check::normalize_name(name);

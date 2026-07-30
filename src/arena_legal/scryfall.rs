@@ -23,10 +23,8 @@ struct BulkDataResponse {
 struct BulkDataEntry {
     #[serde(rename = "type")]
     entry_type: String,
-    #[serde(rename = "download_uri")]
-    download_uri: String,
-    #[serde(rename = "jsonl_download_uri", default)]
-    jsonl_download_uri: Option<String>,
+    #[serde(rename = "jsonl_download_uri")]
+    jsonl_download_uri: String,
     #[serde(rename = "updated_at")]
     updated_at: String,
     name: String,
@@ -256,64 +254,32 @@ fn download_and_cache() -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn st
 
     eprintln!("Oracle Cards: updated_at = {}", oracle.updated_at);
 
-    // Step 2: Download card data
-    // Prefer gzipped JSONL if available, fall back to plain JSON
-    let use_gzip = oracle.jsonl_download_uri.is_some();
-    let url = if use_gzip {
-        let url = oracle.jsonl_download_uri.as_ref().unwrap();
-        eprintln!("Downloading JSONL (gzipped) from: {url}");
-        url.as_str()
-    } else {
-        eprintln!("Downloading JSON from: {}", oracle.download_uri);
-        oracle.download_uri.as_str()
-    };
+    // Step 2: Download card data (always gzipped JSONL)
+    let url = &oracle.jsonl_download_uri;
+    eprintln!("Downloading JSONL (gzipped) from: {url}");
 
-    let mut response = agent
-        .get(url)
-        .call()?;
+    let mut response = agent.get(url).call()?;
+    let reader = response
+        .body_mut()
+        .with_config()
+        .limit(250 * 1024 * 1024)
+        .reader();
 
-    let content = if use_gzip {
-        let reader = response
-            .body_mut()
-            .with_config()
-            .limit(250 * 1024 * 1024)
-            .reader();
+    let mut decoder = GzDecoder::new(reader);
+    let mut buf = Vec::new();
+    decoder.read_to_end(&mut buf)?;
+    let content = String::from_utf8(buf)?;
 
-        let mut decoder = GzDecoder::new(reader);
-        let mut buf = Vec::new();
-        decoder.read_to_end(&mut buf)?;
-        String::from_utf8(buf)?
-    } else {
-        response
-            .body_mut()
-            .with_config()
-            .limit(600 * 1024 * 1024) // 600MB for uncompressed JSON
-            .read_to_string()?
-    };
-
-    // Step 3: Parse into index
+    // Step 3: Parse JSONL into index
     let mut cards = HashMap::new();
     let mut count = 0usize;
 
-    if use_gzip {
-        // JSONL: one card object per line
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            if let Ok(card) = serde_json::from_str::<ScryfallCardEntry>(line) {
-                if is_usable(&card) {
-                    let key = normalize_card_name(&card.name);
-                    cards.insert(key, card);
-                    count += 1;
-                }
-            }
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
         }
-    } else {
-        // Plain JSON: a JSON array of card objects
-        let arr: Vec<ScryfallCardEntry> = serde_json::from_str(&content)?;
-        for card in arr {
+        if let Ok(card) = serde_json::from_str::<ScryfallCardEntry>(line) {
             if is_usable(&card) {
                 let key = normalize_card_name(&card.name);
                 cards.insert(key, card);

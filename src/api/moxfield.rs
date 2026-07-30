@@ -1,22 +1,25 @@
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
+use impersonate_rs::client::RequestBuilder;
 use serde::Deserialize;
 
-use impersonate_rs::Response;
+use impersonate_rs::{Browser, Client, Response, Error as IRSError};
 
 use crate::card::clean_collector_number;
+use crate::db::Db;
 use crate::share::{DeckCard, DeckDetail, DeckSource, DeckSummary};
 
 const PAGE_SIZE: u32 = 100;
-const RATE_LIMIT_DELAY: Duration = Duration::from_millis(667);
 const MAX_RETRIES: u32 = 5;
 const BASE_RETRY_DELAY: Duration = Duration::from_secs(2);
+const SEARCH_DELAY: Duration = Duration::from_millis(1112);
+const FETCH_DELAY: Duration = Duration::from_millis(667);
 
 fn moxfield_version() -> String {
     let epoch = SystemTime::now()
@@ -252,8 +255,19 @@ pub fn page_delay() {
     let lock = LAST.get_or_init(|| Mutex::new(SystemTime::now()));
     let mut last = lock.lock().unwrap();
     let elapsed = last.elapsed().unwrap_or_default();
-    if elapsed < RATE_LIMIT_DELAY {
-        thread::sleep(RATE_LIMIT_DELAY - elapsed);
+    if elapsed < SEARCH_DELAY {
+        thread::sleep(SEARCH_DELAY - elapsed);
+    }
+    *last = SystemTime::now();
+}
+
+pub fn fetch_delay() {
+    static LAST: OnceLock<Mutex<SystemTime>> = OnceLock::new();
+    let lock = LAST.get_or_init(|| Mutex::new(SystemTime::now()));
+    let mut last = lock.lock().unwrap();
+    let elapsed = last.elapsed().unwrap_or_default();
+    if elapsed < FETCH_DELAY {
+        thread::sleep(FETCH_DELAY - elapsed);
     }
     *last = SystemTime::now();
 }
@@ -288,19 +302,30 @@ impl Default for MoxfieldQuery {
     }
 }
 
+impl MoxfieldQuery {
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "f={:?}&fmt={:?}&h={:?}&n={:?}&c={:?}&cc={:?}&ci={:?}&st={:?}&sd={:?}",
+            self.filter, self.format, self.hub_name, self.deck_name,
+            self.commander, self.commander_card_id, self.card_id,
+            self.sort_type, self.sort_direction,
+        )
+    }
+}
+
 pub struct MoxfieldAPI;
 
 impl MoxfieldAPI {
-    fn client() -> impersonate_rs::Client {
-        impersonate_rs::Client::builder()
-            .impersonate(impersonate_rs::Browser::Chrome142)
+    fn client() -> Client {
+        Client::builder()
+            .impersonate(Browser::Chrome142)
             .build()
     }
 
     fn build_req(
-        client: &impersonate_rs::Client,
+        client: &Client,
         url: &str,
-    ) -> Result<impersonate_rs::client::RequestBuilder, impersonate_rs::Error> {
+    ) -> Result<RequestBuilder, IRSError> {
         client
             .get(url)
             .header("Accept", "application/json, text/plain, */*")?
@@ -309,7 +334,7 @@ impl MoxfieldAPI {
     }
 
     fn send_with_retry(
-        client: &impersonate_rs::Client,
+        client: &Client,
         url: &str,
         wait: Option<&dyn Fn(Duration)>,
     ) -> Result<Response, Box<dyn Error>> {
@@ -339,7 +364,6 @@ impl MoxfieldAPI {
                     .and_then(|v| v.parse::<f64>().ok())
                     .map(Duration::from_secs_f64)
                     .unwrap_or(delay);
-                eprintln!("retrying after {retry_after:?}");
                 if attempt + 1 < MAX_RETRIES {
                     if let Some(w) = wait {
                         w(retry_after);
@@ -394,11 +418,14 @@ impl MoxfieldAPI {
     pub fn find_decks(
         query: &MoxfieldQuery,
         wait: Option<&dyn Fn(Duration)>,
+        progress: Option<&dyn Fn(u32, u32)>,
+        cache: Option<&Db>,
     ) -> Result<Vec<DeckSummary>, Box<dyn Error>> {
         let client = Self::client();
         let limit = query.limit.unwrap_or(u32::MAX);
         let mut all = Vec::new();
         let mut page = 1u32;
+        let mut total_pages = u32::MAX;
         let commander_id = query
             .commander
             .as_ref()
@@ -406,7 +433,34 @@ impl MoxfieldAPI {
             .transpose()?
             .flatten();
 
+        let fp = cache.map(|_| query.fingerprint());
+        let pages_cached: HashSet<u32> = if let Some(ref fp) = fp {
+            cache.unwrap().get_fetched_page_ids(fp).unwrap_or_default().into_iter().collect()
+        } else {
+            HashSet::new()
+        };
+
         loop {
+            if all.len() as u32 >= limit {
+                break;
+            }
+            if let Some(p) = progress {
+                p(page, total_pages);
+            }
+
+            if pages_cached.contains(&page) {
+                if let Some(db) = cache {
+                    if let Ok(Some(json)) = db.get_cached_page(fp.as_ref().unwrap(), page) {
+                        if let Ok(decks) = serde_json::from_str::<Vec<DeckSummary>>(&json) {
+                            let remaining = limit.saturating_sub(all.len() as u32) as usize;
+                            all.extend(decks.into_iter().take(remaining));
+                            page += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+
             page_delay();
             let mut url = format!(
                 "https://api2.moxfield.com/v2/decks/search?pageNumber={page}&pageSize={PAGE_SIZE}&sortType={}&sortDirection={}", query.sort_type, query.sort_direction
@@ -439,14 +493,16 @@ impl MoxfieldAPI {
                 return Err(format!("Moxfield API error {status} on page {page}: {text:.200}").into());
             }
             let search: MoxSearchResponse = resp.json()?;
+            total_pages = search.total_pages;
             let remaining = limit.saturating_sub(all.len() as u32) as usize;
+            let mut page_decks = Vec::new();
             for sd in search.data.into_iter().take(remaining) {
                 let owner = sd
                     .created_by_user
                     .or_else(|| sd.authors.first().cloned())
                     .map(|a| a.user_name)
                     .unwrap_or_default();
-                all.push(DeckSummary {
+                let deck = DeckSummary {
                     id: sd.public_id.clone(),
                     name: sd.name,
                     format: MoxfieldFormat::from_str(&sd.format).to_string(),
@@ -456,8 +512,20 @@ impl MoxfieldAPI {
                     created_at: sd.created_at_utc,
                     updated_at: sd.last_updated_at_utc,
                     public_url: sd.public_url,
-                });
+                };
+                all.push(deck.clone());
+                page_decks.push(deck);
             }
+
+            if let Some(ref fp) = fp {
+                if let Some(db) = cache {
+                    if let Ok(summaries_json) = serde_json::to_string(&page_decks) {
+                        let _ = db.save_search_query(fp, &query.fingerprint(), total_pages);
+                        let _ = db.save_cached_page(fp, page, &summaries_json);
+                    }
+                }
+            }
+
             if all.len() as u32 >= limit || page >= search.total_pages {
                 break;
             }
@@ -467,6 +535,7 @@ impl MoxfieldAPI {
     }
 
     pub fn fetch_deck(public_id: &str, wait: Option<&dyn Fn(Duration)>) -> Result<DeckDetail, Box<dyn Error>> {
+        fetch_delay();
         let resp = Self::send_with_retry(
             &Self::client(),
             &format!("https://api.moxfield.com/v3/decks/all/{public_id}"),

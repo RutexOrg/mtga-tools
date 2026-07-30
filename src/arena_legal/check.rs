@@ -87,7 +87,7 @@ fn fetch_card_from_api(name: &str) -> Option<ScryfallCardEntry> {
     serde_json::from_str::<ScryfallCardEntry>(&body).ok()
 }
 
-fn is_available_on_arena(card: &ScryfallCardEntry) -> bool {
+pub(crate) fn is_available_on_arena(card: &ScryfallCardEntry) -> bool {
     if card.games.iter().any(|g| g == "arena") {
         return true;
     }
@@ -102,7 +102,7 @@ fn is_available_on_arena(card: &ScryfallCardEntry) -> bool {
     false
 }
 
-fn get_legality(card: &ScryfallCardEntry, format: ArenaFormat) -> LegalityStatus {
+pub(crate) fn get_legality(card: &ScryfallCardEntry, format: ArenaFormat) -> LegalityStatus {
     let key = format.scryfall_key();
     match card.legalities.get(key) {
         Some(status) => match status.as_str() {
@@ -137,6 +137,24 @@ pub fn check_single_card(engine: &ArenaLegal, name: &str, count: u32, format: Ar
             available_on_arena: false,
             legality: LegalityStatus::NotFound,
         },
+    }
+}
+
+// ── Multi-Format Card Check (single lookup, all formats) ─────────────────────
+
+pub fn check_card_all_formats(engine: &ArenaLegal, name: &str, count: u32, formats: &[ArenaFormat]) -> Vec<CardCheck> {
+    match lookup_card(engine, name) {
+        Some(result) => {
+            let card = result.card();
+            let available = is_available_on_arena(card);
+            formats.iter().map(|fmt| {
+                let legality = get_legality(card, *fmt);
+                CardCheck { name: name.to_string(), count, available_on_arena: available, legality }
+            }).collect()
+        }
+        None => formats.iter().map(|_| {
+            CardCheck { name: name.to_string(), count, available_on_arena: false, legality: LegalityStatus::NotFound }
+        }).collect(),
     }
 }
 

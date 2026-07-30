@@ -17,6 +17,13 @@ pub struct Db {
     conn: Connection,
 }
 
+impl Db {
+    /// Provide access to the underlying SQLite connection for advanced queries.
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+}
+
 pub struct DeckInfo {
     pub provider_id: String,
     pub name: String,
@@ -53,11 +60,23 @@ impl Db {
             .unwrap_or(0);
 
         if version == SCHEMA_VERSION {
-            // Add indexes if missing (safe to run on existing DBs)
+            // Migrations for existing DBs (safe to run every time)
             conn.execute_batch(r#"
                 CREATE INDEX IF NOT EXISTS idx_deck_cards_deck_id ON deck_cards(deck_id);
                 CREATE INDEX IF NOT EXISTS idx_deck_cards_card_id ON deck_cards(card_id);
                 CREATE INDEX IF NOT EXISTS idx_cards_set_cn ON cards("set", cn);
+                CREATE TABLE IF NOT EXISTS search_queries (
+                    fingerprint TEXT PRIMARY KEY,
+                    query_json TEXT NOT NULL,
+                    total_pages INTEGER NOT NULL DEFAULT 0,
+                    expires_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS search_pages (
+                    fingerprint TEXT NOT NULL REFERENCES search_queries(fingerprint),
+                    page_number INTEGER NOT NULL,
+                    summaries_json TEXT NOT NULL,
+                    PRIMARY KEY (fingerprint, page_number)
+                );
             "#)?;
             return Ok(Self { conn });
         }
@@ -131,6 +150,20 @@ impl Db {
                     "id" INTEGER PRIMARY KEY AUTOINCREMENT, 
                     "query" VARCHAR(50) NULL DEFAULT NULL, 
                     "type" VARCHAR(10) NULL DEFAULT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS search_queries (
+                    fingerprint TEXT PRIMARY KEY,
+                    query_json TEXT NOT NULL,
+                    total_pages INTEGER NOT NULL DEFAULT 0,
+                    expires_at INTEGER NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS search_pages (
+                    fingerprint TEXT NOT NULL REFERENCES search_queries(fingerprint),
+                    page_number INTEGER NOT NULL,
+                    summaries_json TEXT NOT NULL,
+                    PRIMARY KEY (fingerprint, page_number)
                 );
             "#,
         )?;
@@ -300,6 +333,61 @@ impl Db {
 
     
 
+    pub fn deck_cards_by_ids(&self, ids: &[&str]) -> Result<HashMap<String, Vec<CardEntry>>, Error> {
+        if ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT dc.deck_id, c.name, c.\"set\", c.cn, dc.count FROM deck_cards dc
+             JOIN cards c ON c.id = dc.card_id
+             WHERE dc.deck_id IN ({placeholders})
+             ORDER BY dc.deck_id"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let params: Vec<Box<dyn ToSql>> = ids
+            .iter()
+            .map(|id| Box::new(*id) as Box<dyn ToSql>)
+            .collect();
+        let param_refs: Vec<&dyn ToSql> = params.iter().map(|p| p.as_ref()).collect();
+
+        let rows = stmt.query_map(param_refs.as_slice(), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                CardEntry::new(
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i32>(4)?.max(0) as u32,
+                ),
+            ))
+        })?;
+
+        let mut result: HashMap<String, Vec<CardEntry>> = HashMap::new();
+        for row in rows {
+            let (deck_id, card) = row?;
+            result.entry(deck_id).or_default().push(card);
+        }
+        Ok(result)
+    }
+
+    pub fn load_normalized_names(&self) -> Result<HashMap<String, String>, Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT name FROM cards",
+        )?;
+        let names: Vec<String> = stmt.query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let cache: HashMap<String, String> = names.into_iter()
+            .map(|name| {
+                let norm = crate::card::normalize_name(&name);
+                (name, norm)
+            })
+            .collect();
+
+        Ok(cache)
+    }
+
     pub fn upsert(&self, query: &str, query_type: &QueryType) -> Result<(), Error> {
         let exists: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM queries WHERE query = ?1 AND type = ?2",
@@ -312,6 +400,63 @@ impl Db {
         self.conn.execute(
             "INSERT INTO queries (query, type) VALUES (?1, ?2)",
             params![query, query_type.to_string()],
+        )?;
+        Ok(())
+    }
+
+    fn search_clock() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+    }
+
+    pub fn get_cached_search(&self, fingerprint: &str) -> Result<Option<u32>, Error> {
+        let now = Self::search_clock();
+        match self.conn.query_row(
+            "SELECT total_pages FROM search_queries WHERE fingerprint = ?1 AND expires_at > ?2",
+            params![fingerprint, now],
+            |row| row.get::<_, u32>(0),
+        ) {
+            Ok(tp) => Ok(Some(tp)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save_search_query(&self, fingerprint: &str, query_json: &str, total_pages: u32) -> Result<(), Error> {
+        let now = Self::search_clock();
+        self.conn.execute(
+            "INSERT OR REPLACE INTO search_queries (fingerprint, query_json, total_pages, expires_at) VALUES (?1, ?2, ?3, ?4)",
+            params![fingerprint, query_json, total_pages, now + 86400],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_fetched_page_ids(&self, fingerprint: &str) -> Result<Vec<u32>, Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT page_number FROM search_pages WHERE fingerprint = ?1 ORDER BY page_number",
+        )?;
+        let rows = stmt.query_map(params![fingerprint], |row| row.get::<_, u32>(0))?;
+        rows.collect()
+    }
+
+    pub fn get_cached_page(&self, fingerprint: &str, page: u32) -> Result<Option<String>, Error> {
+        match self.conn.query_row(
+            "SELECT summaries_json FROM search_pages WHERE fingerprint = ?1 AND page_number = ?2",
+            params![fingerprint, page],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(json) => Ok(Some(json)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save_cached_page(&self, fingerprint: &str, page: u32, summaries_json: &str) -> Result<(), Error> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO search_pages (fingerprint, page_number, summaries_json) VALUES (?1, ?2, ?3)",
+            params![fingerprint, page, summaries_json],
         )?;
         Ok(())
     }

@@ -1,5 +1,7 @@
 use std::fmt;
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::share::DeckCard;
 
 /// Unified card representation — the single internal type across the project.
@@ -45,6 +47,39 @@ impl fmt::Display for CardEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} {} ({}) {}", self.count, self.name, self.set, self.cn)
     }
+}
+
+/// Normalize a card name for collection-matching purposes.
+///
+/// Strips A- prefix, parenthetical suffixes, fancy unicode, diacritics,
+/// and keeps only alphanumeric/space/apostrophe/hyphen.
+pub fn normalize_name(raw: &str) -> String {
+    let mut name = raw.trim().to_lowercase();
+
+    if name.starts_with("a-") {
+        name = name[2..].trim().to_string();
+    }
+
+    if let Some(pos) = name.rfind('(') {
+        if name.ends_with(')') {
+            name = name[..pos].trim().to_string();
+        }
+    }
+
+    name = name.replace('\u{00e6}', "ae");
+    name = name.replace('\u{2019}', "'");
+    name = name.replace('`', "'");
+    name = name.replace('\u{2014}', "-");
+    name = name.replace('\u{2013}', "-");
+
+    let stripped: String = name.nfd().filter(|c| !('\u{0300}'..='\u{036f}').contains(c)).collect();
+    name = stripped;
+
+    let cleaned: String = name.chars()
+        .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '\'' || *c == '-')
+        .collect();
+
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Normalize a collector number to digits-only for matching with Arena collections.

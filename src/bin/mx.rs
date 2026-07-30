@@ -3,7 +3,7 @@ use std::time::Duration;
 use indicatif::{ProgressBar, ProgressStyle};
 use rand::prelude::IteratorRandom;
 
-use mtga_tools::moxfield::{MoxfieldAPI, MoxfieldFormat, MoxfieldQuery};
+use mtga_tools::api::moxfield::{MoxfieldAPI, MoxfieldFormat, MoxfieldQuery};
 
 fn wait_with_progress(d: Duration) {
     let secs = d.as_secs_f64();
@@ -32,7 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ..Default::default()
     };
 
-    let decks = MoxfieldAPI::find_decks(&query, Some(&wait_with_progress))?;
+    let decks = MoxfieldAPI::find_decks(&query, Some(&wait_with_progress), None, None)?;
     println!("Found {} decks", decks.len());
 
     let preview = decks
