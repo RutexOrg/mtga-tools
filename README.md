@@ -8,7 +8,7 @@ My personal scripts to download decks from archidekt & moxfield.
 # API Limits
 
 ## Moxfield: 
-~1req / s, 10000 decks API limit
+~1 req/s, 10000 decks API limit (100 pages)
 
 ## Archidekt
 3000 Decks per search
@@ -18,7 +18,7 @@ My personal scripts to download decks from archidekt & moxfield.
 1. config 
 2. specify import extractor json file + config
 3. fix 1/1 
-6. endpoint for fetchign random decks
-7. params to find in fetched decks by --name-- and by containing cards 
-8. export local saved cards into sqlite and move comparison to it?
-9. Add caching of data after  target/debug/search --limit 20000...
+6. endpoint for fetchign random decks? / simulate 
+7. export local saved cards into sqlite and move comparison to it?
+8. Ingame hand and current stack reader? / universal scanner framework with initially unknown data? match to the version of the game, single pass + save?
+
