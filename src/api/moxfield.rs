@@ -18,8 +18,8 @@ use crate::share::{DeckCard, DeckDetail, DeckSource, DeckSummary};
 const PAGE_SIZE: u32 = 100;
 const MAX_RETRIES: u32 = 5;
 const BASE_RETRY_DELAY: Duration = Duration::from_secs(2);
-const SEARCH_DELAY: Duration = Duration::from_millis(1112);
-const FETCH_DELAY: Duration = Duration::from_millis(667);
+const SEARCH_DELAY: Duration = Duration::from_millis(1100);
+const FETCH_DELAY: Duration = Duration::from_millis(100);
 
 fn moxfield_version() -> String {
     let epoch = SystemTime::now()
@@ -79,7 +79,7 @@ impl SortType {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MoxfieldFormat {
     Standard,
     Modern,
@@ -89,8 +89,40 @@ pub enum MoxfieldFormat {
     Pauper,
     Pioneer,
     Historic,
+    HistoricBrawl,
+    Timeless,
     Brawl,
+    Alchemy,
+    Explorer,
     None,
+    Premodern,
+    Oldschool,
+    PreDh,
+    PauperEdh,
+    DanDan,
+    DuelCommander,
+    DuelCommanderRussian,
+    Oathbreaker,
+    Gladiator,
+    Centurion,
+    Conquest,
+    PennyDreadful,
+    Primordial,
+    Archon,
+    Leviathan,
+    Pendragon,
+    TinyLeaders,
+    ValueVintage,
+    HighlanderAustralian,
+    HighlanderCanadian,
+    HighlanderEuropean,
+    HighlanderGauntlet,
+    Alpha40,
+    FutureStandard,
+    CommanderPrecons,
+    CompetitiveBrawl,
+    Precons,
+    SecretLair,
     Other(String),
 }
 
@@ -105,8 +137,40 @@ impl MoxfieldFormat {
             "pauper" => Self::Pauper,
             "pioneer" => Self::Pioneer,
             "historic" => Self::Historic,
+            "historicbrawl" => Self::HistoricBrawl,
+            "timeless" => Self::Timeless,
             "brawl" => Self::Brawl,
+            "alchemy" => Self::Alchemy,
+            "explorer" => Self::Explorer,
             "none" => Self::None,
+            "premodern" => Self::Premodern,
+            "oldschool" => Self::Oldschool,
+            "predh" => Self::PreDh,
+            "pauperedh" => Self::PauperEdh,
+            "dandan" => Self::DanDan,
+            "duelcommander" => Self::DuelCommander,
+            "duelcommanderrussian" => Self::DuelCommanderRussian,
+            "oathbreaker" => Self::Oathbreaker,
+            "gladiator" => Self::Gladiator,
+            "centurion" => Self::Centurion,
+            "conquest" => Self::Conquest,
+            "pennydreadful" => Self::PennyDreadful,
+            "primordial" => Self::Primordial,
+            "archon" => Self::Archon,
+            "leviathan" => Self::Leviathan,
+            "pendragon" => Self::Pendragon,
+            "tinyleaders" => Self::TinyLeaders,
+            "valuevintage" => Self::ValueVintage,
+            "highlanderaustralian" => Self::HighlanderAustralian,
+            "highlandercanadian" => Self::HighlanderCanadian,
+            "highlandereuropean" => Self::HighlanderEuropean,
+            "highlandergauntlet" => Self::HighlanderGauntlet,
+            "alpha40" => Self::Alpha40,
+            "futurestandard" => Self::FutureStandard,
+            "commanderprecons" => Self::CommanderPrecons,
+            "competitivebrawl" => Self::CompetitiveBrawl,
+            "precons" => Self::Precons,
+            "secretlair" => Self::SecretLair,
             other => Self::Other(other.to_owned()),
         }
     }
@@ -123,8 +187,40 @@ impl Display for MoxfieldFormat {
             Self::Pauper => write!(f, "Pauper"),
             Self::Pioneer => write!(f, "Pioneer"),
             Self::Historic => write!(f, "Historic"),
+            Self::HistoricBrawl => write!(f, "HistoricBrawl"),
+            Self::Timeless => write!(f, "Timeless"),
             Self::Brawl => write!(f, "Brawl"),
+            Self::Alchemy => write!(f, "Alchemy"),
+            Self::Explorer => write!(f, "Explorer"),
             Self::None => write!(f, "None"),
+            Self::Premodern => write!(f, "Premodern"),
+            Self::Oldschool => write!(f, "Oldschool"),
+            Self::PreDh => write!(f, "PreDh"),
+            Self::PauperEdh => write!(f, "PauperEdh"),
+            Self::DanDan => write!(f, "DanDan"),
+            Self::DuelCommander => write!(f, "DuelCommander"),
+            Self::DuelCommanderRussian => write!(f, "DuelCommanderRussian"),
+            Self::Oathbreaker => write!(f, "Oathbreaker"),
+            Self::Gladiator => write!(f, "Gladiator"),
+            Self::Centurion => write!(f, "Centurion"),
+            Self::Conquest => write!(f, "Conquest"),
+            Self::PennyDreadful => write!(f, "PennyDreadful"),
+            Self::Primordial => write!(f, "Primordial"),
+            Self::Archon => write!(f, "Archon"),
+            Self::Leviathan => write!(f, "Leviathan"),
+            Self::Pendragon => write!(f, "Pendragon"),
+            Self::TinyLeaders => write!(f, "TinyLeaders"),
+            Self::ValueVintage => write!(f, "ValueVintage"),
+            Self::HighlanderAustralian => write!(f, "HighlanderAustralian"),
+            Self::HighlanderCanadian => write!(f, "HighlanderCanadian"),
+            Self::HighlanderEuropean => write!(f, "HighlanderEuropean"),
+            Self::HighlanderGauntlet => write!(f, "HighlanderGauntlet"),
+            Self::Alpha40 => write!(f, "Alpha40"),
+            Self::FutureStandard => write!(f, "FutureStandard"),
+            Self::CommanderPrecons => write!(f, "CommanderPrecons"),
+            Self::CompetitiveBrawl => write!(f, "CompetitiveBrawl"),
+            Self::Precons => write!(f, "Precons"),
+            Self::SecretLair => write!(f, "SecretLair"),
             Self::Other(s) => write!(f, "{s}"),
         }
     }
@@ -272,6 +368,7 @@ pub fn fetch_delay() {
     *last = SystemTime::now();
 }
 
+#[derive(Debug, Clone)]
 pub struct MoxfieldQuery {
     pub filter: Option<String>,
     pub format: Option<MoxfieldFormat>,
@@ -284,6 +381,54 @@ pub struct MoxfieldQuery {
     pub sort_type: SortType,
     pub sort_direction: SortDirection,
 }
+
+/// All known `fmt` filter values for deck search, verified against the API
+/// (each returned `totalResults > 0`). `commander` is intentionally last so it
+/// is only searched after all other formats have not filled the requested limit.
+pub const ALL_FORMATS: &[MoxfieldFormat] = &[
+    MoxfieldFormat::Standard,
+    MoxfieldFormat::Modern,
+    MoxfieldFormat::Pioneer,
+    MoxfieldFormat::Legacy,
+    MoxfieldFormat::Vintage,
+    MoxfieldFormat::Pauper,
+    MoxfieldFormat::Historic,
+    MoxfieldFormat::HistoricBrawl,
+    MoxfieldFormat::Timeless,
+    MoxfieldFormat::Brawl,
+    MoxfieldFormat::Alchemy,
+    MoxfieldFormat::Explorer,
+    MoxfieldFormat::None,
+    MoxfieldFormat::Premodern,
+    MoxfieldFormat::Oldschool,
+    MoxfieldFormat::PreDh,
+    MoxfieldFormat::PauperEdh,
+    MoxfieldFormat::DanDan,
+    MoxfieldFormat::DuelCommander,
+    MoxfieldFormat::DuelCommanderRussian,
+    MoxfieldFormat::Oathbreaker,
+    MoxfieldFormat::Gladiator,
+    MoxfieldFormat::Centurion,
+    MoxfieldFormat::Conquest,
+    MoxfieldFormat::PennyDreadful,
+    MoxfieldFormat::Primordial,
+    MoxfieldFormat::Archon,
+    MoxfieldFormat::Leviathan,
+    MoxfieldFormat::Pendragon,
+    MoxfieldFormat::TinyLeaders,
+    MoxfieldFormat::ValueVintage,
+    MoxfieldFormat::HighlanderAustralian,
+    MoxfieldFormat::HighlanderCanadian,
+    MoxfieldFormat::HighlanderEuropean,
+    MoxfieldFormat::HighlanderGauntlet,
+    MoxfieldFormat::Alpha40,
+    MoxfieldFormat::FutureStandard,
+    MoxfieldFormat::CommanderPrecons,
+    MoxfieldFormat::CompetitiveBrawl,
+    MoxfieldFormat::Precons,
+    MoxfieldFormat::SecretLair,
+    MoxfieldFormat::Commander,
+];
 
 impl Default for MoxfieldQuery {
     fn default() -> Self {
@@ -440,14 +585,11 @@ impl MoxfieldAPI {
     pub fn find_decks(
         query: &MoxfieldQuery,
         wait: Option<&dyn Fn(Duration)>,
-        progress: Option<&dyn Fn(u32, u32)>,
+        progress: Option<&dyn Fn(&str, u32, Option<u32>)>,
         cache: Option<&Db>,
     ) -> Result<Vec<DeckSummary>, Box<dyn Error>> {
         let client = Self::client();
         let limit = query.limit.unwrap_or(u32::MAX);
-        let mut all = Vec::new();
-        let mut page = 1u32;
-        let mut total_pages = u32::MAX;
         let commander_id = query
             .commander
             .as_ref()
@@ -455,30 +597,102 @@ impl MoxfieldAPI {
             .transpose()?
             .flatten();
 
-        let search_query = query.search_params(commander_id.as_deref());
+        let mut all: Vec<DeckSummary> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        match &query.format {
+            Some(f) => {
+                let mut fmt_query = query.clone();
+                fmt_query.format = Some(f.clone());
+                Self::search_format(
+                    &client, &fmt_query, commander_id.as_deref(),
+                    wait, progress, cache, &mut all, &mut seen, limit,
+                )?;
+            }
+            None => {
+                for fmt in ALL_FORMATS {
+                    if all.len() as u32 >= limit {
+                        break;
+                    }
+                    let mut fmt_query = query.clone();
+                    fmt_query.format = Some(fmt.clone());
+                    Self::search_format(
+                        &client, &fmt_query, commander_id.as_deref(),
+                        wait, progress, cache, &mut all, &mut seen, limit,
+                    )?;
+                }
+            }
+        }
+
+        Ok(all)
+    }
+
+    fn search_format(
+        client: &Client,
+        query: &MoxfieldQuery,
+        commander_id: Option<&str>,
+        wait: Option<&dyn Fn(Duration)>,
+        progress: Option<&dyn Fn(&str, u32, Option<u32>)>,
+        cache: Option<&Db>,
+        all: &mut Vec<DeckSummary>,
+        seen: &mut HashSet<String>,
+        limit: u32,
+    ) -> Result<(), Box<dyn Error>> {
+        let fmt_name = query
+            .format
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+
+        let search_query = query.search_params(commander_id);
         let fp = cache.map(|_| search_query.clone());
+        let total_pages: Option<u32> = if let Some(ref fp) = fp {
+            cache.unwrap().get_cached_search(fp).unwrap_or(None)
+        } else {
+            None
+        };
         let pages_cached: HashSet<u32> = if let Some(ref fp) = fp {
-            cache.unwrap().get_fetched_page_ids(fp).unwrap_or_default().into_iter().collect()
+            cache
+                .unwrap()
+                .get_fetched_page_ids(fp)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| total_pages.map_or(true, |tp| *p <= tp))
+                .collect()
         } else {
             HashSet::new()
         };
+
+        let mut page = 1u32;
+        let mut total_pages = total_pages;
 
         loop {
             if all.len() as u32 >= limit {
                 break;
             }
+            if let Some(tp) = total_pages {
+                if page > tp {
+                    break;
+                }
+            }
             if let Some(p) = progress {
-                p(page, total_pages);
+                p(&fmt_name, page, total_pages);
             }
 
             if pages_cached.contains(&page) {
                 if let Some(db) = cache {
                     if let Ok(Some(json)) = db.get_cached_page(fp.as_ref().unwrap(), page) {
                         if let Ok(decks) = serde_json::from_str::<Vec<DeckSummary>>(&json) {
-                            let remaining = limit.saturating_sub(all.len() as u32) as usize;
-                            all.extend(decks.into_iter().take(remaining));
-                            page += 1;
-                            continue;
+                            if !decks.is_empty() {
+                                let remaining = limit.saturating_sub(all.len() as u32) as usize;
+                                for deck in decks.into_iter().take(remaining) {
+                                    if seen.insert(deck.id.clone()) {
+                                        all.push(deck);
+                                    }
+                                }
+                                page += 1;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -489,14 +703,14 @@ impl MoxfieldAPI {
                 "https://api2.moxfield.com/v2/decks/search?pageNumber={page}&pageSize={PAGE_SIZE}&{search_query}"
             );
 
-            let resp = Self::send_with_retry(&client, &url, wait)?;
+            let resp = Self::send_with_retry(client, &url, wait)?;
             let status = resp.status();
             if status != 200 {
                 let text = resp.text().unwrap_or_default();
                 return Err(format!("Moxfield API error {status} on page {page}: {text:.200}").into());
             }
             let search: MoxSearchResponse = resp.json()?;
-            total_pages = search.total_pages;
+            total_pages = Some(search.total_pages);
             let remaining = limit.saturating_sub(all.len() as u32) as usize;
             let mut page_decks = Vec::new();
             for sd in search.data.into_iter().take(remaining) {
@@ -516,14 +730,18 @@ impl MoxfieldAPI {
                     updated_at: sd.last_updated_at_utc,
                     public_url: sd.public_url,
                 };
-                all.push(deck.clone());
-                page_decks.push(deck);
+                if seen.insert(deck.id.clone()) {
+                    all.push(deck.clone());
+                    page_decks.push(deck);
+                }
             }
 
             if let Some(ref fp) = fp {
                 if let Some(db) = cache {
                     if let Ok(summaries_json) = serde_json::to_string(&page_decks) {
-                        let _ = db.save_search_query(fp, total_pages);
+                        if let Some(tp) = total_pages {
+                            let _ = db.save_search_query(fp, tp);
+                        }
                         let _ = db.save_cached_page(fp, page, &summaries_json);
                     }
                 }
@@ -534,7 +752,7 @@ impl MoxfieldAPI {
             }
             page += 1;
         }
-        Ok(all)
+        Ok(())
     }
 
     pub fn fetch_deck(public_id: &str, wait: Option<&dyn Fn(Duration)>) -> Result<DeckDetail, Box<dyn Error>> {
@@ -594,5 +812,27 @@ impl MoxfieldAPI {
             source: DeckSource::Moxfield,
             cards,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fmt_roundtrip_matches_api_values() {
+        for fmt in ALL_FORMATS {
+            let slug = fmt.to_string().to_lowercase();
+            let back = MoxfieldFormat::from_str(&slug);
+            assert_eq!(back.to_string().to_lowercase(), slug, "fmt {slug}");
+            assert!(!slug.contains(' '), "fmt {slug} must not contain spaces");
+            assert!(!slug.is_empty());
+        }
+    }
+
+    #[test]
+    fn commander_is_last() {
+        assert_eq!(ALL_FORMATS.last(), Some(&MoxfieldFormat::Commander));
+        assert!(ALL_FORMATS.windows(2).all(|w| w[0] != MoxfieldFormat::Commander));
     }
 }

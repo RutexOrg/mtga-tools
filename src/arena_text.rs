@@ -77,7 +77,7 @@ impl Default for ArenaDeck {
 /// - `<count>x <card_name>` (optional x suffix)
 /// - `<count> <card_name> (<set_code>) <collector_number>`
 /// - `<count> <card_name> (<set_code>)`
-/// - Sideboard section starts with a line containing only "Sideboard"
+/// - Section headers on their own line: "Commander", "Companion", "Deck" (main), "Sideboard"
 /// - Blank lines are ignored
 pub fn parse(input: &str) -> Result<ArenaDeck, ParseError> {
     let mut deck = ArenaDeck::new();
@@ -89,9 +89,16 @@ pub fn parse(input: &str) -> Result<ArenaDeck, ParseError> {
             continue;
         }
 
-        // Sideboard section marker
+        // Section markers
         if line.eq_ignore_ascii_case("Sideboard") {
             in_sideboard = true;
+            continue;
+        }
+        if line.eq_ignore_ascii_case("Commander")
+            || line.eq_ignore_ascii_case("Companion")
+            || line.eq_ignore_ascii_case("Deck")
+        {
+            in_sideboard = false;
             continue;
         }
 
@@ -209,6 +216,102 @@ fn extract_set_info(s: &str) -> (String, Option<String>, Option<String>) {
     (s.to_string(), None, None)
 }
 
+/// Split one CSV row into fields, honoring double-quoted fields.
+///
+/// A field is quoted if it starts with `"`; a `""` inside a quoted field is an
+/// escaped quote. Unquoted fields are trimmed of surrounding whitespace.
+fn split_csv_row(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut chars = line.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    field.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                field.push(c);
+            }
+        } else if c == '"' {
+            in_quotes = true;
+        } else if c == ',' {
+            fields.push(std::mem::take(&mut field));
+        } else {
+            field.push(c);
+        }
+    }
+    fields.push(field);
+    fields
+}
+
+/// Parse a collection CSV (e.g. from the mtga-collection-extractor) into deck entries.
+///
+/// The header row is matched by column name (case-insensitive). Recognized
+/// columns: `count`, `name`, `set`, `cn`; any other columns (e.g. `card_id`)
+/// are ignored. Rows without a `name` are skipped, so unknown-card exports that
+/// only carry an ArenaID contribute nothing.
+pub fn parse_collection_csv(input: &str) -> Result<Vec<DeckEntry>, String> {
+    let input = input.trim_start_matches('\u{feff}');
+    let mut rows = input.lines().filter(|l| !l.trim().is_empty());
+
+    let header = rows
+        .next()
+        .ok_or_else(|| "empty CSV".to_string())?;
+    let header_fields = split_csv_row(header);
+    let column = |name: &str| {
+        header_fields
+            .iter()
+            .position(|h| h.trim().eq_ignore_ascii_case(name))
+    };
+
+    let i_count = column("count").ok_or_else(|| "missing 'count' column".to_string())?;
+    let i_name = column("name").ok_or_else(|| "missing 'name' column".to_string())?;
+    let i_set = column("set");
+    let i_cn = column("cn");
+
+    let mut entries = Vec::new();
+    for row in rows {
+        let fields = split_csv_row(row);
+        let name = fields
+            .get(i_name)
+            .map(|s| s.trim().to_string())
+            .unwrap_or_default();
+        if name.is_empty() {
+            continue;
+        }
+        let count = fields
+            .get(i_count)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1);
+        let set = i_set
+            .and_then(|i| fields.get(i))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cn = i_cn
+            .and_then(|i| fields.get(i))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        entries.push(DeckEntry {
+            count,
+            name,
+            set,
+            collector_number: cn,
+        });
+    }
+
+    if entries.is_empty() {
+        return Err("no rows with a non-empty 'name' column".to_string());
+    }
+    Ok(entries)
+}
+
 /// Serialize an ArenaDeck to MTGA text format.
 pub fn to_text(deck: &ArenaDeck) -> String {
     let mut out = String::new();
@@ -300,5 +403,45 @@ mod tests {
         let deck = parse("").unwrap();
         assert!(deck.main.is_empty());
         assert!(deck.sideboard.is_empty());
+    }
+
+    #[test]
+    fn parse_commander_deck_sections() {
+        let input = "Commander\n1 Crucias, Titan of the Waves (Y23) 18\n\nDeck\n1 Blood Crypt (RNA) 245\n87 Mountain (KTK) 256\n\nSideboard\n1 Negate\n";
+        let deck = parse(input).unwrap();
+        assert_eq!(deck.main.len(), 3);
+        assert_eq!(deck.main[0].name, "Crucias, Titan of the Waves");
+        assert_eq!(deck.main[1].name, "Blood Crypt");
+        assert_eq!(deck.sideboard.len(), 1);
+        assert_eq!(deck.sideboard[0].name, "Negate");
+    }
+
+    #[test]
+    fn parse_collection_csv_basic() {
+        let input = "card_id,count,name,set,cn\n77106,4,+2 Mace,AFR,1\n81204,2,\"A-Alrund, God of the Cosmos\",KHM,40\n";
+        let entries = parse_collection_csv(input).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].count, 4);
+        assert_eq!(entries[0].name, "+2 Mace");
+        assert_eq!(entries[0].set.as_deref(), Some("AFR"));
+        assert_eq!(entries[0].collector_number.as_deref(), Some("1"));
+        assert_eq!(entries[1].name, "A-Alrund, God of the Cosmos");
+        assert_eq!(entries[1].set.as_deref(), Some("KHM"));
+        assert_eq!(entries[1].collector_number.as_deref(), Some("40"));
+    }
+
+    #[test]
+    fn parse_collection_csv_skips_unnamed_rows() {
+        let input = "Count,Name,ArenaID\n1,,2165\n2,Lightning Bolt,0\n";
+        let entries = parse_collection_csv(input).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Lightning Bolt");
+        assert_eq!(entries[0].count, 2);
+    }
+
+    #[test]
+    fn parse_collection_csv_missing_name_column() {
+        let err = parse_collection_csv("card_id,count,set,cn\n77106,4,AFR,1\n").unwrap_err();
+        assert!(err.contains("name"));
     }
 }

@@ -1,9 +1,12 @@
 use std::error::Error;
+use std::fs;
 use std::time::Duration;
 
 use clap::{ValueEnum, Parser};
 use indicatif::{ProgressBar, ProgressStyle};
 
+use mtga_tools::arena_text;
+use mtga_tools::arena_text::DeckEntry;
 use mtga_tools::db::{Db, QueryType};
 use mtga_tools::api::archidekt::{ArchidektAPI, DeckFormat, DeckQuery, OrderBy};
 use mtga_tools::api::moxfield::{MoxfieldAPI, MoxfieldFormat, MoxfieldQuery, SortDirection, SortType};
@@ -25,11 +28,17 @@ fn wait_with_progress(d: Duration) {
     pb.finish_and_clear();
 }
 
-#[derive(Parser)]
+#[derive(Parser, Clone)]
 #[command(name = "search", about = "Search for decks on Archidekt or Moxfield")]
 struct Cli {
     #[arg(long)]
     card_name: Option<String>,
+
+    #[arg(long, help = "Path to an MTGA-format deck file; searches each card name in it (replaces --card-name)")]
+    source_deck: Option<String>,
+
+    #[arg(long, help = "Path to a collection CSV (card_id,count,name,set,cn); searches each card name in it (replaces --card-name)")]
+    source_collection: Option<String>,
 
     #[arg(long, short = 'n')]
     name: Option<String>,
@@ -91,20 +100,72 @@ fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
     let db = Db::open(&cli.db)?;
 
-    if let Some(t) = cli.name.as_deref()
-        .map(|name| (name.to_string(), QueryType::Name))
-        .or_else(|| cli.card_name.as_deref().map(|card_name| (card_name.to_string(), QueryType::Card))) 
-    {
-        db.upsert(&t.0, &t.1)?;
+    let mut entries: Vec<DeckEntry> = Vec::new();
+    if let Some(path) = &cli.source_deck {
+        let text = fs::read_to_string(path)?;
+        let deck = arena_text::parse(&text)
+            .map_err(|e| format!("Failed to parse deck file '{path}': {e}"))?;
+        entries = deck.main.into_iter().chain(deck.sideboard).collect();
+    }
+    if let Some(path) = &cli.source_collection {
+        let text = fs::read_to_string(path)?;
+        entries = arena_text::parse_collection_csv(&text)
+            .map_err(|e| format!("Failed to parse collection CSV '{path}': {e}"))?;
+    }
+
+    let queries: Vec<(String, QueryType)> = if !entries.is_empty() {
+        let mut seen = std::collections::HashSet::new();
+        entries
+            .into_iter()
+            .map(|e| e.name)
+            .filter(|name| seen.insert(name.clone()))
+            .map(|name| (name, QueryType::Card))
+            .collect()
     } else {
+        let mut queries = Vec::new();
+        if let Some(name) = cli.name.clone() {
+            queries.push((name, QueryType::Name));
+        }
+        if let Some(card_name) = cli.card_name.clone() {
+            queries.push((card_name, QueryType::Card));
+        }
+        queries
+    };
+
+    if queries.is_empty() {
         println!("Empty request, not saving...");
     }
 
+    for (query, qtype) in &queries {
+        db.upsert(query, qtype)?;
 
-    match cli.source {
-        SourceArg::Archidekt => search_archidekt(&cli, &db),
-        SourceArg::Moxfield => search_moxfield(&cli, &db),
+        let card_cli = match qtype {
+            QueryType::Card => Cli {
+                card_name: Some(query.clone()),
+                name: None,
+                ..cli.clone()
+            },
+            QueryType::Name => Cli {
+                name: Some(query.clone()),
+                card_name: None,
+                ..cli.clone()
+            },
+        };
+
+        match cli.source {
+            SourceArg::Archidekt => search_archidekt(&card_cli, &db)?,
+            SourceArg::Moxfield => search_moxfield(&card_cli, &db)?,
+        }
     }
+
+    if queries.is_empty() {
+        match cli.source {
+            SourceArg::Archidekt => search_archidekt(&cli, &db)?,
+            SourceArg::Moxfield => search_moxfield(&cli, &db)?,
+        }
+    }
+
+    Ok(())
 }
 
 fn search_archidekt(cli: &Cli, db: &Db) -> Result<(), Box<dyn Error>> {
@@ -228,7 +289,10 @@ fn search_moxfield(cli: &Cli, db: &Db) -> Result<(), Box<dyn Error>> {
     let decks = MoxfieldAPI::find_decks(
         &query,
         Some(&wait_with_progress),
-        Some(&|page, total| search_pb.set_message(format!("{page}/{total}"))),
+        Some(&|fmt, page, total| {
+            let total = total.map(|t| t.to_string()).unwrap_or_else(|| "?".into());
+            search_pb.set_message(format!("{fmt} {page}/{total}"));
+        }),
         Some(db),
     )?;
     search_pb.finish_and_clear();
