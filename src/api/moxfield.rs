@@ -229,6 +229,13 @@ impl Display for MoxfieldFormat {
 }
 
 #[derive(Debug, Deserialize)]
+struct MoxApiError {
+    status: u16,
+    code: String,
+    details: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct CardSearchResponse {
     #[serde(rename = "hasMore")]
     has_more: Option<bool>,
@@ -572,16 +579,26 @@ impl MoxfieldAPI {
             .into());
         }
         let body = resp.text()?;
-        if let Ok(search) = from_str::<CardSearchResponse>(&body) {
-            if search.has_more.is_none() {
-                eprintln!("[card_name_to_id] response missing `hasMore` for '{name}':\n{body}");
+        let search: CardSearchResponse = match from_str(&body) {
+            Ok(search) => search,
+            Err(_) => {
+                if let Ok(err) = from_str::<MoxApiError>(&body) {
+                    if err.code == "not_found" {
+                        return Ok(None);
+                    }
+                }
+                eprintln!("[card_name_to_id] failed to parse response for '{name}':\n{body}");
+                return Err(format!(
+                    "Moxfield API error parsing card search for '{name}': {body:.200}"
+                )
+                .into());
             }
-        } else {
-            eprintln!("[card_name_to_id] failed to parse response for '{name}':\n{body}");
+        };
+        if search.has_more.is_none() {
+            eprintln!("[card_name_to_id] response missing `hasMore` for '{name}':\n{body}");
         }
-        let body: CardSearchResponse = from_str(&body)?;
         let lower = name.to_lowercase();
-        let id = body
+        let id = search
             .data
             .into_iter()
             .find(|entry| entry.name.to_lowercase() == lower)
