@@ -1,11 +1,15 @@
 use std::collections::HashMap;
-use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::error::Error;
+use std::fs::{File, create_dir_all, read_to_string, write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use directories::ProjectDirs;
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
+use serde_json::{from_str, to_string, to_string_pretty};
+use ureq::Agent;
 
 const BULK_DATA_URL: &str = "https://api.scryfall.com/bulk-data";
 const CACHE_FILE: &str = "scryfall-oracle-cache.jsonl";
@@ -56,12 +60,14 @@ struct CacheMeta {
 
 // ── Public API ───────────────────────────────────────────────────────────────
 
-pub fn load_oracle_cards(refresh: bool) -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn std::error::Error>> {
+pub fn load_oracle_cards(
+    refresh: bool,
+) -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn Error>> {
     let cache_path = cache_path();
     let meta_path = meta_path();
 
     if !refresh && cache_path.exists() && meta_path.exists() {
-        let meta: CacheMeta = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+        let meta: CacheMeta = from_str(&read_to_string(&meta_path)?)?;
         if !is_stale(&meta) {
             eprintln!(
                 "Using cached Scryfall data ({} cards, cached at {})",
@@ -80,18 +86,18 @@ pub fn load_oracle_cards(refresh: bool) -> Result<HashMap<String, ScryfallCardEn
 // ── Internals ────────────────────────────────────────────────────────────────
 
 fn cache_path() -> PathBuf {
-    let dirs = directories::ProjectDirs::from("", "", "mtga-tools")
-        .expect("Could not determine project directories");
+    let dirs =
+        ProjectDirs::from("", "", "mtga-tools").expect("Could not determine project directories");
     let cache_dir = dirs.cache_dir();
-    fs::create_dir_all(cache_dir).ok();
+    create_dir_all(cache_dir).ok();
     cache_dir.join(CACHE_FILE)
 }
 
 fn meta_path() -> PathBuf {
-    let dirs = directories::ProjectDirs::from("", "", "mtga-tools")
-        .expect("Could not determine project directories");
+    let dirs =
+        ProjectDirs::from("", "", "mtga-tools").expect("Could not determine project directories");
     let cache_dir = dirs.cache_dir();
-    fs::create_dir_all(cache_dir).ok();
+    create_dir_all(cache_dir).ok();
     cache_dir.join(format!("{CACHE_FILE}.meta.json"))
 }
 
@@ -107,7 +113,7 @@ fn is_stale(meta: &CacheMeta) -> bool {
     }
 }
 
-fn parse_iso8601(s: &str) -> Result<SystemTime, Box<dyn std::error::Error>> {
+fn parse_iso8601(s: &str) -> Result<SystemTime, Box<dyn Error>> {
     // Simple parser for "2026-07-13T21:03:15.000+00:00" format
     // Just extract date and time parts
     let s = s.trim_end_matches('Z');
@@ -208,10 +214,8 @@ fn is_usable(card: &ScryfallCardEntry) -> bool {
         && !card.type_line.contains("Vanguard")
 }
 
-fn load_from_cache(
-    path: &PathBuf,
-) -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn std::error::Error>> {
-    let file = fs::File::open(path)?;
+fn load_from_cache(path: &PathBuf) -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn Error>> {
+    let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut cards = HashMap::new();
 
@@ -220,7 +224,7 @@ fn load_from_cache(
         if line.trim().is_empty() {
             continue;
         }
-        if let Ok(card) = serde_json::from_str::<ScryfallCardEntry>(&line) {
+        if let Ok(card) = from_str::<ScryfallCardEntry>(&line) {
             if is_usable(&card) {
                 let key = normalize_card_name(&card.name);
                 cards.insert(key, card);
@@ -232,8 +236,8 @@ fn load_from_cache(
     Ok(cards)
 }
 
-fn download_and_cache() -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn std::error::Error>> {
-    let agent = ureq::Agent::new_with_defaults();
+fn download_and_cache() -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn Error>> {
+    let agent = Agent::new_with_defaults();
 
     // Step 1: Get bulk data metadata
     eprintln!("Fetching Scryfall bulk data metadata...");
@@ -244,7 +248,7 @@ fn download_and_cache() -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn st
         .body_mut()
         .read_to_string()?;
 
-    let bulk_resp: BulkDataResponse = serde_json::from_str(&body)?;
+    let bulk_resp: BulkDataResponse = from_str(&body)?;
 
     let oracle = bulk_resp
         .data
@@ -279,7 +283,7 @@ fn download_and_cache() -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn st
         if line.is_empty() {
             continue;
         }
-        if let Ok(card) = serde_json::from_str::<ScryfallCardEntry>(line) {
+        if let Ok(card) = from_str::<ScryfallCardEntry>(line) {
             if is_usable(&card) {
                 let key = normalize_card_name(&card.name);
                 cards.insert(key, card);
@@ -295,10 +299,9 @@ fn download_and_cache() -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn st
     let meta_path = meta_path();
 
     {
-        let mut cache_file = fs::File::create(&cache_path)?;
-        use std::io::Write;
+        let mut cache_file = File::create(&cache_path)?;
         for card in cards.values() {
-            let line = serde_json::to_string(card)?;
+            let line = to_string(card)?;
             writeln!(cache_file, "{line}")?;
         }
     }
@@ -308,7 +311,7 @@ fn download_and_cache() -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn st
         cached_at: now_iso8601(),
         card_count: count,
     };
-    fs::write(&meta_path, serde_json::to_string_pretty(&meta)?)?;
+    write(&meta_path, to_string_pretty(&meta)?)?;
 
     eprintln!("Cached to {}", cache_path.display());
     Ok(cards)

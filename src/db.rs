@@ -1,13 +1,14 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::fs::copy;
 use std::path::Path;
-
+use std::process::exit;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, Error, OpenFlags, ToSql, params};
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 
-use crate::card::CardEntry;
+use crate::card::{CardEntry, normalize_name};
 use crate::share::DeckDetail;
 
 const SCHEMA_VERSION: u32 = 7;
@@ -39,7 +40,6 @@ impl DeckInfo {
     }
 }
 
-
 #[derive(Serialize, Deserialize, Debug, PartialEq, Display, EnumString)]
 #[strum(serialize_all = "lowercase")]
 pub enum QueryType {
@@ -68,11 +68,10 @@ impl Db {
             eprintln!(
                 "Database schema version {version} is newer than supported ({SCHEMA_VERSION}). Please update the program."
             );
-            std::process::exit(1);
+            exit(1);
         }
 
         eprintln!("Migrating database schema from v{version} to v{SCHEMA_VERSION}...");
-
         if version > 0 {
             let mut backup_path = path.to_path_buf();
             let backup_suffix = SCHEMA_VERSION.saturating_sub(version);
@@ -83,8 +82,11 @@ impl Db {
                     .unwrap_or("database"),
                 backup_suffix
             ));
-            if let Err(err) = fs::copy(path, &backup_path) {
-                eprintln!("Failed to create database backup at {}: {err}", backup_path.display());
+            if let Err(err) = copy(path, &backup_path) {
+                eprintln!(
+                    "Failed to create database backup at {}: {err}",
+                    backup_path.display()
+                );
             }
         }
 
@@ -176,8 +178,14 @@ impl Db {
     }
 
     pub fn delete_deck(&self, provider_id: &str) -> Result<(), Error> {
-        self.conn.execute("DELETE FROM deck_cards WHERE deck_id = ?1", params![provider_id])?;
-        self.conn.execute("DELETE FROM decks WHERE provider_id = ?1", params![provider_id])?;
+        self.conn.execute(
+            "DELETE FROM deck_cards WHERE deck_id = ?1",
+            params![provider_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM decks WHERE provider_id = ?1",
+            params![provider_id],
+        )?;
         Ok(())
     }
 
@@ -202,16 +210,13 @@ impl Db {
             .map(|id| Box::new(*id) as Box<dyn ToSql>)
             .collect();
         let param_refs: Vec<&dyn ToSql> = params.iter().map(|p| p.as_ref()).collect();
-        let set = stmt.query_map(param_refs.as_slice(), |row| row.get::<_, String>(0))?
+        let set = stmt
+            .query_map(param_refs.as_slice(), |row| row.get::<_, String>(0))?
             .collect::<Result<HashSet<_>, _>>()?;
         Ok(set)
     }
 
-    pub fn replace_cards(
-        &self,
-        provider_id: &str,
-        cards: &[CardEntry],
-    ) -> Result<(), Error> {
+    pub fn replace_cards(&self, provider_id: &str, cards: &[CardEntry]) -> Result<(), Error> {
         let mut merged: HashMap<(&str, &str), (&str, u32)> = HashMap::new();
         for c in cards {
             let key = (c.set.as_str(), c.cn.as_str());
@@ -219,12 +224,12 @@ impl Db {
             entry.1 += c.count;
         }
 
-        let mut upsert = self.conn.prepare(
-            "INSERT OR IGNORE INTO cards (name, \"set\", cn) VALUES (?1, ?2, ?3)",
-        )?;
-        let mut get_id = self.conn.prepare(
-            "SELECT id FROM cards WHERE \"set\" = ?1 AND cn = ?2",
-        )?;
+        let mut upsert = self
+            .conn
+            .prepare("INSERT OR IGNORE INTO cards (name, \"set\", cn) VALUES (?1, ?2, ?3)")?;
+        let mut get_id = self
+            .conn
+            .prepare("SELECT id FROM cards WHERE \"set\" = ?1 AND cn = ?2")?;
         let mut card_ids: HashMap<(&str, &str), i64> = HashMap::new();
         for ((set, cn), (name, _)) in &merged {
             upsert.execute(params![name, set, cn])?;
@@ -232,12 +237,14 @@ impl Db {
             card_ids.insert((set, cn), id);
         }
 
-        self.conn
-            .execute("DELETE FROM deck_cards WHERE deck_id = ?1", params![provider_id])?;
-
-        let mut insert = self.conn.prepare(
-            "INSERT INTO deck_cards (deck_id, card_id, count) VALUES (?1, ?2, ?3)",
+        self.conn.execute(
+            "DELETE FROM deck_cards WHERE deck_id = ?1",
+            params![provider_id],
         )?;
+
+        let mut insert = self
+            .conn
+            .prepare("INSERT INTO deck_cards (deck_id, card_id, count) VALUES (?1, ?2, ?3)")?;
         for ((set, cn), (_, count)) in &merged {
             insert.execute(params![provider_id, card_ids[&(*set, *cn)], *count as i32])?;
         }
@@ -255,9 +262,9 @@ impl Db {
     }
 
     pub fn get_all_decks(&self) -> Result<Vec<DeckInfo>, Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT provider_id, name, format, source FROM decks ORDER BY provider_id",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT provider_id, name, format, source FROM decks ORDER BY provider_id")?;
         let rows = stmt.query_map([], |row| {
             Ok(DeckInfo {
                 provider_id: row.get(0)?,
@@ -318,9 +325,10 @@ impl Db {
         Ok(result)
     }
 
-    
-
-    pub fn deck_cards_by_ids(&self, ids: &[&str]) -> Result<HashMap<String, Vec<CardEntry>>, Error> {
+    pub fn deck_cards_by_ids(
+        &self,
+        ids: &[&str],
+    ) -> Result<HashMap<String, Vec<CardEntry>>, Error> {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -359,15 +367,15 @@ impl Db {
     }
 
     pub fn load_normalized_names(&self) -> Result<HashMap<String, String>, Error> {
-        let mut stmt = self.conn.prepare(
-            "SELECT DISTINCT name FROM cards",
-        )?;
-        let names: Vec<String> = stmt.query_map([], |row| row.get(0))?
+        let mut stmt = self.conn.prepare("SELECT DISTINCT name FROM cards")?;
+        let names: Vec<String> = stmt
+            .query_map([], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
 
-        let cache: HashMap<String, String> = names.into_iter()
+        let cache: HashMap<String, String> = names
+            .into_iter()
             .map(|name| {
-                let norm = crate::card::normalize_name(&name);
+                let norm = normalize_name(&name);
                 (name, norm)
             })
             .collect();
@@ -392,8 +400,8 @@ impl Db {
     }
 
     fn search_clock() -> i64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64
     }
@@ -406,7 +414,7 @@ impl Db {
             |row| row.get::<_, u32>(0),
         ) {
             Ok(tp) => Ok(Some(tp)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -435,12 +443,17 @@ impl Db {
             |row| row.get::<_, String>(0),
         ) {
             Ok(json) => Ok(Some(json)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(e),
         }
     }
 
-    pub fn save_cached_page(&self, fingerprint: &str, page: u32, summaries_json: &str) -> Result<(), Error> {
+    pub fn save_cached_page(
+        &self,
+        fingerprint: &str,
+        page: u32,
+        summaries_json: &str,
+    ) -> Result<(), Error> {
         self.conn.execute(
             "INSERT OR REPLACE INTO search_pages (fingerprint, page_number, summaries_json) VALUES (?1, ?2, ?3)",
             params![fingerprint, page, summaries_json],
@@ -461,7 +474,8 @@ fn migrate(conn: &Connection, from: u32) -> Result<(), Error> {
     // encoding of the raw query parameters, query_json column removed). The
     // cache is ephemeral, so rebuild these tables; decks/cards stay intact.
     if from == 6 {
-        conn.execute_batch(r#"
+        conn.execute_batch(
+            r#"
             DROP TABLE IF EXISTS search_pages;
             DROP TABLE IF EXISTS search_queries;
             CREATE TABLE search_queries (
@@ -475,7 +489,8 @@ fn migrate(conn: &Connection, from: u32) -> Result<(), Error> {
                 summaries_json TEXT NOT NULL,
                 PRIMARY KEY (fingerprint, page_number)
             );
-        "#)?;
+        "#,
+        )?;
     }
 
     conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -485,18 +500,23 @@ fn migrate(conn: &Connection, from: u32) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env::temp_dir;
+    use std::fs::remove_file;
+    use std::path::PathBuf;
+    use std::process::id;
 
-    fn tmp_path(name: &str) -> std::path::PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!("mtga-db-test-{name}-{}.db", std::process::id()));
-        let _ = fs::remove_file(&p);
-        let _ = fs::remove_file(format!("{}-wal", p.display()));
-        let _ = fs::remove_file(format!("{}-shm", p.display()));
+    fn tmp_path(name: &str) -> PathBuf {
+        let mut p = temp_dir();
+        p.push(format!("mtga-db-test-{name}-{}.db", id()));
+        let _ = remove_file(&p);
+        let _ = remove_file(format!("{}-wal", p.display()));
+        let _ = remove_file(format!("{}-shm", p.display()));
         p
     }
 
     fn seed_decks_cards(conn: &Connection) {
-        conn.execute_batch(r#"
+        conn.execute_batch(
+            r#"
             CREATE TABLE decks (
                 provider_id     TEXT PRIMARY KEY,
                 name            TEXT NOT NULL,
@@ -523,24 +543,33 @@ mod tests {
                 "query" VARCHAR(50) NULL DEFAULT NULL,
                 "type" VARCHAR(10) NULL DEFAULT NULL
             );
-        "#)
+        "#,
+        )
         .unwrap();
         conn.execute(
             "INSERT INTO decks VALUES ('d1','Deck A','Commander','2024-01-01','2024-01-02','Moxfield')",
             [],
         )
         .unwrap();
-        conn.execute("INSERT INTO cards (name, [set], cn) VALUES ('Sol Ring','CMD','1')", [])
+        conn.execute(
+            "INSERT INTO cards (name, [set], cn) VALUES ('Sol Ring','CMD','1')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO deck_cards VALUES ('d1', 1, 2)", [])
             .unwrap();
-        conn.execute("INSERT INTO deck_cards VALUES ('d1', 1, 2)", []).unwrap();
-        conn.execute("INSERT INTO queries (query, type) VALUES ('sol ring','card')", [])
-            .unwrap();
+        conn.execute(
+            "INSERT INTO queries (query, type) VALUES ('sol ring','card')",
+            [],
+        )
+        .unwrap();
     }
 
     /// Old v6 schema: search cache tables carry the legacy `query_json` column.
     fn seed_legacy_v6(conn: &Connection) {
         seed_decks_cards(conn);
-        conn.execute_batch(r#"
+        conn.execute_batch(
+            r#"
             CREATE TABLE search_queries (
                 fingerprint TEXT PRIMARY KEY,
                 query_json TEXT NOT NULL,
@@ -553,14 +582,16 @@ mod tests {
                 summaries_json TEXT NOT NULL,
                 PRIMARY KEY (fingerprint, page_number)
             );
-        "#)
+        "#,
+        )
         .unwrap();
         conn.execute(
             "INSERT INTO search_queries VALUES ('legacy-fp','legacy-query-json',3,9999999999)",
             [],
         )
         .unwrap();
-        conn.execute("INSERT INTO search_pages VALUES ('legacy-fp', 1, '[]')", []).unwrap();
+        conn.execute("INSERT INTO search_pages VALUES ('legacy-fp', 1, '[]')", [])
+            .unwrap();
         conn.pragma_update(None, "user_version", 6).unwrap();
     }
 
@@ -600,7 +631,8 @@ mod tests {
             1
         );
         assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM deck_cards", [], |r| r.get::<_, i64>(0))
+            conn.query_row("SELECT COUNT(*) FROM deck_cards", [], |r| r
+                .get::<_, i64>(0))
                 .unwrap(),
             1
         );
@@ -615,12 +647,14 @@ mod tests {
             vec!["fingerprint", "total_pages", "expires_at"]
         );
         assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM search_queries", [], |r| r.get::<_, i64>(0))
+            conn.query_row("SELECT COUNT(*) FROM search_queries", [], |r| r
+                .get::<_, i64>(0))
                 .unwrap(),
             0
         );
         assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM search_pages", [], |r| r.get::<_, i64>(0))
+            conn.query_row("SELECT COUNT(*) FROM search_pages", [], |r| r
+                .get::<_, i64>(0))
                 .unwrap(),
             0
         );
@@ -654,7 +688,8 @@ mod tests {
             1
         );
         assert_eq!(
-            conn.query_row("SELECT COUNT(*) FROM deck_cards", [], |r| r.get::<_, i64>(0))
+            conn.query_row("SELECT COUNT(*) FROM deck_cards", [], |r| r
+                .get::<_, i64>(0))
                 .unwrap(),
             1
         );
@@ -691,7 +726,8 @@ mod tests {
         let path = tmp_path("cache");
         let db = Db::open(&path).unwrap();
         db.save_search_query("raw-fp", 5).unwrap();
-        db.save_cached_page("raw-fp", 2, "[{\"id\":\"x\"}]").unwrap();
+        db.save_cached_page("raw-fp", 2, "[{\"id\":\"x\"}]")
+            .unwrap();
 
         let page_ids = db.get_fetched_page_ids("raw-fp").unwrap();
         assert_eq!(page_ids, vec![2]);

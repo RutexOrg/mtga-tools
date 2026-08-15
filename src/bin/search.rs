@@ -1,15 +1,19 @@
+use std::collections::HashSet;
 use std::error::Error;
-use std::fs;
+use std::fs::read_to_string;
+use std::process::exit;
+use std::thread::sleep;
 use std::time::Duration;
 
-use clap::{ValueEnum, Parser};
+use clap::{Parser, ValueEnum};
 use indicatif::{ProgressBar, ProgressStyle};
 
-use mtga_tools::arena_text;
-use mtga_tools::arena_text::DeckEntry;
-use mtga_tools::db::{Db, QueryType};
 use mtga_tools::api::archidekt::{ArchidektAPI, DeckFormat, DeckQuery, OrderBy};
-use mtga_tools::api::moxfield::{MoxfieldAPI, MoxfieldFormat, MoxfieldQuery, SortDirection, SortType};
+use mtga_tools::api::moxfield::{
+    MoxfieldAPI, MoxfieldFormat, MoxfieldQuery, SortDirection, SortType,
+};
+use mtga_tools::arena_text::{DeckEntry, parse, parse_collection_csv};
+use mtga_tools::db::{Db, QueryType};
 
 fn wait_with_progress(d: Duration) {
     let secs = d.as_secs_f64();
@@ -22,7 +26,7 @@ fn wait_with_progress(d: Duration) {
             .progress_chars("█▉▊▋▌▍▎▏ "),
     );
     for _ in 0..secs as u64 {
-        std::thread::sleep(Duration::from_secs(1));
+        sleep(Duration::from_secs(1));
         pb.inc(1);
     }
     pb.finish_and_clear();
@@ -34,10 +38,16 @@ struct Cli {
     #[arg(long)]
     card_name: Option<String>,
 
-    #[arg(long, help = "Path to an MTGA-format deck file; searches each card name in it (replaces --card-name)")]
+    #[arg(
+        long,
+        help = "Path to an MTGA-format deck file; searches each card name in it (replaces --card-name)"
+    )]
     source_deck: Option<String>,
 
-    #[arg(long, help = "Path to a collection CSV (card_id,count,name,set,cn); searches each card name in it (replaces --card-name)")]
+    #[arg(
+        long,
+        help = "Path to a collection CSV (card_id,count,name,set,cn); searches each card name in it (replaces --card-name)"
+    )]
     source_collection: Option<String>,
 
     #[arg(long, short = 'n')]
@@ -46,7 +56,10 @@ struct Cli {
     #[arg(short, long, default_value_t = 50)]
     limit: u32,
 
-    #[arg(long, help = "Deck format: standard, modern, legacy, vintage, commander, historic")]
+    #[arg(
+        long,
+        help = "Deck format: standard, modern, legacy, vintage, commander, historic"
+    )]
     format: Option<String>,
 
     #[arg(short, long, value_enum, default_value_t = OrderByArg::CreatedAt)]
@@ -61,7 +74,10 @@ struct Cli {
     #[arg(long, help = "Sort direction: asc or desc (Moxfield only)")]
     sort_direction: Option<String>,
 
-    #[arg(long, help = "Sort type: colors, format, deckBracket, updated, created, views, likes, comments (Moxfield only)")]
+    #[arg(
+        long,
+        help = "Sort type: colors, format, deckBracket, updated, created, views, likes, comments (Moxfield only)"
+    )]
     sort_type: Option<String>,
 
     #[arg(long, default_value_t = SourceArg::Archidekt, value_enum)]
@@ -102,19 +118,18 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let mut entries: Vec<DeckEntry> = Vec::new();
     if let Some(path) = &cli.source_deck {
-        let text = fs::read_to_string(path)?;
-        let deck = arena_text::parse(&text)
-            .map_err(|e| format!("Failed to parse deck file '{path}': {e}"))?;
+        let text = read_to_string(path)?;
+        let deck = parse(&text).map_err(|e| format!("Failed to parse deck file '{path}': {e}"))?;
         entries = deck.main.into_iter().chain(deck.sideboard).collect();
     }
     if let Some(path) = &cli.source_collection {
-        let text = fs::read_to_string(path)?;
-        entries = arena_text::parse_collection_csv(&text)
+        let text = read_to_string(path)?;
+        entries = parse_collection_csv(&text)
             .map_err(|e| format!("Failed to parse collection CSV '{path}': {e}"))?;
     }
 
     let queries: Vec<(String, QueryType)> = if !entries.is_empty() {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         entries
             .into_iter()
             .map(|e| e.name)
@@ -174,7 +189,7 @@ fn search_archidekt(cli: &Cli, db: &Db) -> Result<(), Box<dyn Error>> {
         .as_deref()
         .map(|s| DeckFormat::from_name(s).unwrap_or_else(|| {
             eprintln!("Unknown format '{s}'. Known: standard, modern, legacy, vintage, commander, historic");
-            std::process::exit(1);
+            exit(1);
         }));
 
     let query = DeckQuery {
@@ -187,7 +202,10 @@ fn search_archidekt(cli: &Cli, db: &Db) -> Result<(), Box<dyn Error>> {
 
     println!(
         "Searching Archidekt for {} (limit={})...",
-        cli.card_name.as_deref().or(cli.name.as_deref()).unwrap_or("any"),
+        cli.card_name
+            .as_deref()
+            .or(cli.name.as_deref())
+            .unwrap_or("any"),
         cli.limit,
     );
 
@@ -196,7 +214,7 @@ fn search_archidekt(cli: &Cli, db: &Db) -> Result<(), Box<dyn Error>> {
 
     let cached = if cli.force {
         dbg!("Forced");
-        std::collections::HashSet::new()
+        HashSet::new()
     } else {
         let ids: Vec<&str> = decks.iter().map(|d| d.id.as_str()).collect();
         db.existing_deck_ids(&ids)?
@@ -230,10 +248,21 @@ fn search_archidekt(cli: &Cli, db: &Db) -> Result<(), Box<dyn Error>> {
                 db.insert_deck(&detail)?;
                 db.replace_cards(&detail.provider_id, &detail.card_entries())?;
                 fetched += 1;
-                pb.println(format!("[{}/{}] {} ... {} cards saved.", i + 1, decks.len(), deck, count));
+                pb.println(format!(
+                    "[{}/{}] {} ... {} cards saved.",
+                    i + 1,
+                    decks.len(),
+                    deck,
+                    count
+                ));
             }
             Err(e) => {
-                pb.println(format!("[{}/{}] {} ... ERROR: {e}", i + 1, decks.len(), deck));
+                pb.println(format!(
+                    "[{}/{}] {} ... ERROR: {e}",
+                    i + 1,
+                    decks.len(),
+                    deck
+                ));
             }
         }
         pb.inc(1);
@@ -254,7 +283,10 @@ fn search_moxfield(cli: &Cli, db: &Db) -> Result<(), Box<dyn Error>> {
 
     println!(
         "Searching Moxfield for {} (limit={})...",
-        cli.card_name.as_deref().or(cli.name.as_deref()).unwrap_or("any"),
+        cli.card_name
+            .as_deref()
+            .or(cli.name.as_deref())
+            .unwrap_or("any"),
         cli.limit,
     );
 
@@ -301,7 +333,7 @@ fn search_moxfield(cli: &Cli, db: &Db) -> Result<(), Box<dyn Error>> {
     let cached = if cli.force {
         dbg!("Forced");
 
-        std::collections::HashSet::new()
+        HashSet::new()
     } else {
         let ids: Vec<&str> = decks.iter().map(|d| d.id.as_str()).collect();
         db.existing_deck_ids(&ids)?
@@ -335,10 +367,21 @@ fn search_moxfield(cli: &Cli, db: &Db) -> Result<(), Box<dyn Error>> {
                 db.insert_deck(&detail)?;
                 db.replace_cards(&detail.provider_id, &detail.card_entries())?;
                 fetched += 1;
-                pb.println(format!("[{}/{}] {} ... {} cards saved.", i + 1, decks.len(), deck, count));
+                pb.println(format!(
+                    "[{}/{}] {} ... {} cards saved.",
+                    i + 1,
+                    decks.len(),
+                    deck,
+                    count
+                ));
             }
             Err(e) => {
-                pb.println(format!("[{}/{}] {} ... ERROR: {e}", i + 1, decks.len(), deck));
+                pb.println(format!(
+                    "[{}/{}] {} ... ERROR: {e}",
+                    i + 1,
+                    decks.len(),
+                    deck
+                ));
             }
         }
         pb.inc(1);

@@ -1,14 +1,18 @@
 #![allow(dead_code)]
 
-use std::fmt::{self, Display, Formatter};
 use serde::{Deserialize, Deserializer};
+use serde_json::{Value, from_str};
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+use ureq::Agent;
 
 use crate::card::clean_collector_number;
-use crate::share::{self, DeckDetail};
-use crate::share::DeckSource;
+use crate::share::{DeckCard, DeckDetail, DeckSource, DeckSummary};
 
 fn null_as_empty<'de, D>(d: D) -> Result<String, D::Error>
-where D: Deserializer<'de> {
+where
+    D: Deserializer<'de>,
+{
     Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
 }
 
@@ -42,10 +46,12 @@ pub struct DeltaText(String);
 
 impl<'de> Deserialize<'de> for DeltaText {
     fn deserialize<D>(d: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
+    where
+        D: Deserializer<'de>,
+    {
         let raw = String::deserialize(d)?;
-        let Ok(delta) = serde_json::from_str::<Delta>(&raw) else {
-            return Ok(DeltaText(raw))
+        let Ok(delta) = from_str::<Delta>(&raw) else {
+            return Ok(DeltaText(raw));
         };
         let text: String = delta
             .ops
@@ -162,7 +168,9 @@ impl Display for DeckFormat {
 
 impl<'de> Deserialize<'de> for DeckFormat {
     fn deserialize<D>(d: D) -> Result<Self, D::Error>
-    where D: Deserializer<'de> {
+    where
+        D: Deserializer<'de>,
+    {
         Ok(Self::from_id(i32::deserialize(d)?))
     }
 }
@@ -320,12 +328,7 @@ impl Display for ArchDeck {
         write!(
             f,
             "#{} {} [{}] size={} views={} by {}",
-            self.id,
-            self.name,
-            self.deck_format,
-            self.size,
-            self.view_count,
-            self.owner.username,
+            self.id, self.name, self.deck_format, self.size, self.view_count, self.owner.username,
         )
     }
 }
@@ -371,7 +374,7 @@ pub struct ArchDeckDetail {
     pub owner: DeckOwner,
     #[serde(rename = "commentRoot")]
     pub comment_root: i64,
-    pub editors: Option<serde_json::Value>,
+    pub editors: Option<Value>,
     #[serde(rename = "parentFolder")]
     pub parent_folder: i64,
     #[serde(default)]
@@ -379,15 +382,15 @@ pub struct ArchDeckDetail {
     #[serde(default)]
     pub categories: Vec<Category>,
     #[serde(rename = "deckTags", default)]
-    pub deck_tags: Vec<serde_json::Value>,
+    pub deck_tags: Vec<Value>,
     #[serde(rename = "playgroupDeckUrl")]
     pub playgroup_deck_url: Option<String>,
     #[serde(rename = "cardPackage")]
-    pub card_package: Option<serde_json::Value>,
+    pub card_package: Option<Value>,
     #[serde(default)]
     pub cards: Vec<ArchDeckCard>,
     #[serde(rename = "customCards", default)]
-    pub custom_cards: Vec<serde_json::Value>,
+    pub custom_cards: Vec<Value>,
     #[serde(rename = "intentionallySkippedCardData", default)]
     pub intentionally_skipped_card_data: bool,
 }
@@ -499,7 +502,7 @@ pub struct ArchCard {
     #[serde(default)]
     pub flavor: String,
     #[serde(default)]
-    pub games: Vec<serde_json::Value>,
+    pub games: Vec<Value>,
     #[serde(default)]
     pub options: Vec<String>,
     #[serde(rename = "scryfallImageHash", default)]
@@ -533,7 +536,7 @@ pub struct ArchOracleCard {
     #[serde(rename = "edhrecRank")]
     pub edhrec_rank: Option<i64>,
     #[serde(default)]
-    pub faces: Vec<serde_json::Value>,
+    pub faces: Vec<Value>,
     pub layout: String,
     pub uid: String,
     pub legalities: ArchLegalities,
@@ -554,7 +557,7 @@ pub struct ArchOracleCard {
     #[serde(default)]
     pub text: String,
     #[serde(default)]
-    pub tokens: Vec<serde_json::Value>,
+    pub tokens: Vec<Value>,
     #[serde(default)]
     pub toughness: String,
     pub types: Vec<String>,
@@ -575,11 +578,11 @@ pub struct ArchOracleCard {
     #[serde(rename = "twoCardComboSingelton")]
     pub two_card_combo_singelton: bool,
     #[serde(rename = "twoCardComboIds", default)]
-    pub two_card_combo_ids: Vec<serde_json::Value>,
+    pub two_card_combo_ids: Vec<Value>,
     #[serde(rename = "atomicCombos", default)]
-    pub atomic_combos: Vec<serde_json::Value>,
+    pub atomic_combos: Vec<Value>,
     #[serde(rename = "potentialCombos", default)]
-    pub potential_combos: Vec<serde_json::Value>,
+    pub potential_combos: Vec<Value>,
     #[serde(default)]
     pub lang: String,
 }
@@ -602,7 +605,11 @@ pub struct ArchLegalities {
     pub v1v1: String,
     #[serde(rename = "historicbrawl", default)]
     pub historic_brawl: String,
-    #[serde(rename = "competitivebrawl", default, deserialize_with = "null_as_empty")]
+    #[serde(
+        rename = "competitivebrawl",
+        default,
+        deserialize_with = "null_as_empty"
+    )]
     pub competitive_brawl: String,
     #[serde(default)]
     pub premodern: String,
@@ -676,8 +683,8 @@ impl Default for DeckQuery {
 pub struct ArchidektAPI;
 
 impl ArchidektAPI {
-    pub fn find_decks(query: &DeckQuery) -> Result<Vec<share::DeckSummary>, Box<dyn std::error::Error>> {
-        let agent = ureq::Agent::new_with_defaults();
+    pub fn find_decks(query: &DeckQuery) -> Result<Vec<DeckSummary>, Box<dyn Error>> {
+        let agent = Agent::new_with_defaults();
         let mut url = BASE_URL.to_owned();
         let mut decks = Vec::new();
         let limit = query.limit.unwrap_or(u32::MAX) as usize;
@@ -704,7 +711,7 @@ impl ArchidektAPI {
                 .call()?
                 .body_mut()
                 .read_to_string()?;
-            let page: ArchDeckListResponse = serde_json::from_str(&body)?;
+            let page: ArchDeckListResponse = from_str(&body)?;
             let remaining = limit - decks.len();
             if remaining == 0 || page.results.is_empty() {
                 break;
@@ -713,7 +720,7 @@ impl ArchidektAPI {
                 page.results
                     .into_iter()
                     .take(remaining)
-                    .map(|d| share::DeckSummary {
+                    .map(|d| DeckSummary {
                         id: d.id.to_string(),
                         name: d.name,
                         format: d.deck_format.to_string(),
@@ -734,18 +741,18 @@ impl ArchidektAPI {
         Ok(decks)
     }
 
-    pub fn fetch_deck(id: i64) -> Result<DeckDetail, Box<dyn std::error::Error>> {
-        let body = ureq::Agent::new_with_defaults()
+    pub fn fetch_deck(id: i64) -> Result<DeckDetail, Box<dyn Error>> {
+        let body = Agent::new_with_defaults()
             .get(&format!("https://archidekt.com/api/decks/{id}/"))
             .header("Accept", "application/json")
             .call()?
             .body_mut()
             .read_to_string()?;
-        let deck: ArchDeckDetail = serde_json::from_str(&body)?;
-        let cards: Vec<share::DeckCard> = deck
+        let deck: ArchDeckDetail = from_str(&body)?;
+        let cards: Vec<DeckCard> = deck
             .cards
             .iter()
-            .map(|c| share::DeckCard {
+            .map(|c| DeckCard {
                 name: c.card.oracle_card.name.clone(),
                 set: c.card.edition.code.to_uppercase(),
                 cn: clean_collector_number(&c.card.collector_number),

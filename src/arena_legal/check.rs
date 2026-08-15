@@ -1,12 +1,21 @@
+use serde_json::from_str;
 use unicode_normalization::UnicodeNormalization;
+use ureq::Agent;
+use urlencoding::encode;
 
 use super::scryfall::ScryfallCardEntry;
-use super::{ArenaFormat, CardCheck, CardIssue, DeckCheckResult, LegalityStatus, Validity, ArenaLegal};
+use super::{
+    ArenaFormat, ArenaLegal, CardCheck, CardIssue, DeckCheckResult, LegalityStatus, Validity,
+};
 
 // ── Name Normalization ───────────────────────────────────────────────────────
 
 pub fn normalize_name(name: &str) -> String {
-    name.nfkc().collect::<String>().to_lowercase().trim().to_string()
+    name.nfkc()
+        .collect::<String>()
+        .to_lowercase()
+        .trim()
+        .to_string()
 }
 
 // ── Card Lookup ──────────────────────────────────────────────────────────────
@@ -72,19 +81,24 @@ fn is_usable(card: &ScryfallCardEntry) -> bool {
         return false;
     }
     // Card must have games or some Arena legality
-    card.games.iter().any(|g| g == "arena")
-        || card.legalities.values().any(|v| v == "legal")
+    card.games.iter().any(|g| g == "arena") || card.legalities.values().any(|v| v == "legal")
 }
 
 fn fetch_card_from_api(name: &str) -> Option<ScryfallCardEntry> {
     let url = format!(
         "https://api.scryfall.com/cards/named?exact={}",
-        urlencoding::encode(name)
+        encode(name)
     );
-    let agent = ureq::Agent::new_with_defaults();
-    let body = agent.get(&url).header("Accept", "application/json").call().ok()?
-        .body_mut().read_to_string().ok()?;
-    serde_json::from_str::<ScryfallCardEntry>(&body).ok()
+    let agent = Agent::new_with_defaults();
+    let body = agent
+        .get(&url)
+        .header("Accept", "application/json")
+        .call()
+        .ok()?
+        .body_mut()
+        .read_to_string()
+        .ok()?;
+    from_str::<ScryfallCardEntry>(&body).ok()
 }
 
 pub(crate) fn is_available_on_arena(card: &ScryfallCardEntry) -> bool {
@@ -118,7 +132,12 @@ pub(crate) fn get_legality(card: &ScryfallCardEntry, format: ArenaFormat) -> Leg
 
 // ── Single Card Check ────────────────────────────────────────────────────────
 
-pub fn check_single_card(engine: &ArenaLegal, name: &str, count: u32, format: ArenaFormat) -> CardCheck {
+pub fn check_single_card(
+    engine: &ArenaLegal,
+    name: &str,
+    count: u32,
+    format: ArenaFormat,
+) -> CardCheck {
     match lookup_card(engine, name) {
         Some(result) => {
             let card = result.card();
@@ -142,19 +161,38 @@ pub fn check_single_card(engine: &ArenaLegal, name: &str, count: u32, format: Ar
 
 // ── Multi-Format Card Check (single lookup, all formats) ─────────────────────
 
-pub fn check_card_all_formats(engine: &ArenaLegal, name: &str, count: u32, formats: &[ArenaFormat]) -> Vec<CardCheck> {
+pub fn check_card_all_formats(
+    engine: &ArenaLegal,
+    name: &str,
+    count: u32,
+    formats: &[ArenaFormat],
+) -> Vec<CardCheck> {
     match lookup_card(engine, name) {
         Some(result) => {
             let card = result.card();
             let available = is_available_on_arena(card);
-            formats.iter().map(|fmt| {
-                let legality = get_legality(card, *fmt);
-                CardCheck { name: name.to_string(), count, available_on_arena: available, legality }
-            }).collect()
+            formats
+                .iter()
+                .map(|fmt| {
+                    let legality = get_legality(card, *fmt);
+                    CardCheck {
+                        name: name.to_string(),
+                        count,
+                        available_on_arena: available,
+                        legality,
+                    }
+                })
+                .collect()
         }
-        None => formats.iter().map(|_| {
-            CardCheck { name: name.to_string(), count, available_on_arena: false, legality: LegalityStatus::NotFound }
-        }).collect(),
+        None => formats
+            .iter()
+            .map(|_| CardCheck {
+                name: name.to_string(),
+                count,
+                available_on_arena: false,
+                legality: LegalityStatus::NotFound,
+            })
+            .collect(),
     }
 }
 

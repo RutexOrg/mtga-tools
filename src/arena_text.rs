@@ -1,4 +1,6 @@
-use std::fmt;
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+use std::mem::take;
 
 /// A single card entry in a deck list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,7 +30,12 @@ impl DeckEntry {
         }
     }
 
-    pub fn full(count: u32, name: impl Into<String>, set: impl Into<String>, collector_number: impl Into<String>) -> Self {
+    pub fn full(
+        count: u32,
+        name: impl Into<String>,
+        set: impl Into<String>,
+        collector_number: impl Into<String>,
+    ) -> Self {
         Self {
             count,
             name: name.into(),
@@ -123,13 +130,13 @@ pub struct ParseError {
     pub source: LineError,
 }
 
-impl fmt::Display for ParseError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for ParseError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "line {}: {}", self.line, self.source)
     }
 }
 
-impl std::error::Error for ParseError {}
+impl Error for ParseError {}
 
 #[derive(Debug, Clone)]
 pub enum LineError {
@@ -138,8 +145,8 @@ pub enum LineError {
     MissingName,
 }
 
-impl fmt::Display for LineError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for LineError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             LineError::MissingCount => write!(f, "missing card count"),
             LineError::InvalidCount(s) => write!(f, "invalid count: {s:?}"),
@@ -148,7 +155,7 @@ impl fmt::Display for LineError {
     }
 }
 
-impl std::error::Error for LineError {}
+impl Error for LineError {}
 
 fn parse_line(line: &str) -> Result<DeckEntry, LineError> {
     let mut chars = line.chars().peekable();
@@ -158,7 +165,9 @@ fn parse_line(line: &str) -> Result<DeckEntry, LineError> {
     if count_str.is_empty() {
         return Err(LineError::MissingCount);
     }
-    let count: u32 = count_str.parse().map_err(|_| LineError::InvalidCount(count_str))?;
+    let count: u32 = count_str
+        .parse()
+        .map_err(|_| LineError::InvalidCount(count_str))?;
 
     // Skip optional 'x' after count
     if chars.peek() == Some(&'x') || chars.peek() == Some(&'X') {
@@ -204,11 +213,7 @@ fn extract_set_info(s: &str) -> (String, Option<String>, Option<String>) {
                 if after.is_empty() {
                     return (name, Some(set_code.to_uppercase()), None);
                 } else {
-                    return (
-                        name,
-                        Some(set_code.to_uppercase()),
-                        Some(after),
-                    );
+                    return (name, Some(set_code.to_uppercase()), Some(after));
                 }
             }
         }
@@ -240,7 +245,7 @@ fn split_csv_row(line: &str) -> Vec<String> {
         } else if c == '"' {
             in_quotes = true;
         } else if c == ',' {
-            fields.push(std::mem::take(&mut field));
+            fields.push(take(&mut field));
         } else {
             field.push(c);
         }
@@ -259,9 +264,7 @@ pub fn parse_collection_csv(input: &str) -> Result<Vec<DeckEntry>, String> {
     let input = input.trim_start_matches('\u{feff}');
     let mut rows = input.lines().filter(|l| !l.trim().is_empty());
 
-    let header = rows
-        .next()
-        .ok_or_else(|| "empty CSV".to_string())?;
+    let header = rows.next().ok_or_else(|| "empty CSV".to_string())?;
     let header_fields = split_csv_row(header);
     let column = |name: &str| {
         header_fields

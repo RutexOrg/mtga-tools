@@ -1,5 +1,8 @@
-use serde::{Deserialize, Serialize};
 use std::fmt::{self, Display, Formatter};
+
+use serde::{Deserialize, Serialize};
+
+use crate::card::CardEntry;
 
 #[derive(Debug, Clone, strum::Display)]
 #[strum(serialize_all = "PascalCase")]
@@ -23,7 +26,11 @@ pub struct DeckSummary {
 
 impl Display for DeckSummary {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {} [{}] size={} views={} by {}", self.id, self.name, self.format, self.size, self.view_count, self.owner)
+        write!(
+            f,
+            "{} {} [{}] size={} views={} by {}",
+            self.id, self.name, self.format, self.size, self.view_count, self.owner
+        )
     }
 }
 
@@ -43,13 +50,23 @@ pub struct DeckDetail {
 
 impl Display for DeckDetail {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        write!(f, "{} {} [{}] cards={} views={} by {} src={}", self.provider_id, self.name, self.format, self.cards.len(), self.view_count, self.owner, self.source)
+        write!(
+            f,
+            "{} {} [{}] cards={} views={} by {} src={}",
+            self.provider_id,
+            self.name,
+            self.format,
+            self.cards.len(),
+            self.view_count,
+            self.owner,
+            self.source
+        )
     }
 }
 
 impl DeckDetail {
-    pub fn card_entries(&self) -> Vec<crate::card::CardEntry> {
-        self.cards.iter().map(crate::card::CardEntry::from).collect()
+    pub fn card_entries(&self) -> Vec<CardEntry> {
+        self.cards.iter().map(CardEntry::from).collect()
     }
 }
 

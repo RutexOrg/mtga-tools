@@ -1,7 +1,12 @@
-use std::fmt;
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
 
+use serde::Deserialize;
+use serde_json::{Error as JsonError, from_str};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::arena_legal::normalize_name as normalize_arena_name;
+use crate::arena_text::DeckEntry;
 use crate::share::DeckCard;
 
 /// Unified card representation — the single internal type across the project.
@@ -17,7 +22,12 @@ pub struct CardEntry {
 }
 
 impl CardEntry {
-    pub fn new(name: impl Into<String>, set: impl Into<String>, cn: impl Into<String>, count: u32) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        set: impl Into<String>,
+        cn: impl Into<String>,
+        count: u32,
+    ) -> Self {
         Self {
             name: name.into(),
             set: set.into(),
@@ -33,18 +43,18 @@ impl CardEntry {
 
     /// Normalized name key for name-based lookups.
     pub fn name_key(&self) -> String {
-        crate::arena_legal::normalize_name(&self.name)
+        normalize_arena_name(&self.name)
     }
 
     /// Parse a collection JSON string into a list of CardEntry.
-    pub fn from_collection_json(json: &str) -> Result<Vec<Self>, serde_json::Error> {
-        let raw: Vec<CollectionRaw> = serde_json::from_str(json)?;
+    pub fn from_collection_json(json: &str) -> Result<Vec<Self>, JsonError> {
+        let raw: Vec<CollectionRaw> = from_str(json)?;
         Ok(raw.into_iter().map(CardEntry::from).collect())
     }
 }
 
-impl fmt::Display for CardEntry {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for CardEntry {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "{} {} ({}) {}", self.count, self.name, self.set, self.cn)
     }
 }
@@ -72,10 +82,14 @@ pub fn normalize_name(raw: &str) -> String {
     name = name.replace('\u{2014}', "-");
     name = name.replace('\u{2013}', "-");
 
-    let stripped: String = name.nfd().filter(|c| !('\u{0300}'..='\u{036f}').contains(c)).collect();
+    let stripped: String = name
+        .nfd()
+        .filter(|c| !('\u{0300}'..='\u{036f}').contains(c))
+        .collect();
     name = stripped;
 
-    let cleaned: String = name.chars()
+    let cleaned: String = name
+        .chars()
         .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '\'' || *c == '-')
         .collect();
 
@@ -114,7 +128,7 @@ impl From<&DeckCard> for CardEntry {
 }
 
 /// Serde helper for the MTGA collection JSON format.
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, Deserialize)]
 struct CollectionRaw {
     #[serde(rename = "card_id")]
     _card_id: u32,
@@ -142,19 +156,22 @@ pub struct MissingFieldError {
     pub name: String,
 }
 
-impl fmt::Display for MissingFieldError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for MissingFieldError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(f, "card '{}' is missing {}", self.name, self.field)
     }
 }
 
-impl std::error::Error for MissingFieldError {}
+impl Error for MissingFieldError {}
 
-impl TryFrom<crate::arena_text::DeckEntry> for CardEntry {
+impl TryFrom<DeckEntry> for CardEntry {
     type Error = MissingFieldError;
 
-    fn try_from(e: crate::arena_text::DeckEntry) -> Result<Self, Self::Error> {
-        let set = e.set.ok_or_else(|| MissingFieldError { field: "set", name: e.name.clone() })?;
+    fn try_from(e: DeckEntry) -> Result<Self, Self::Error> {
+        let set = e.set.ok_or_else(|| MissingFieldError {
+            field: "set",
+            name: e.name.clone(),
+        })?;
         let cn = e.collector_number.unwrap_or_default();
         Ok(Self {
             name: e.name,

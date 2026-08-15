@@ -1,40 +1,51 @@
 use std::collections::HashMap;
-use std::fs;
+use std::error::Error;
+use std::fs::copy;
 use std::path::Path;
+use std::process::exit;
 
 use clap::Parser;
-use rusqlite::params;
+use rusqlite::{Error as SqlError, params};
 
 use mtga_tools::db::Db;
 
 #[derive(Parser)]
-#[command(name = "merge", about = "Merge decks from one database into another, skipping duplicates")]
+#[command(
+    name = "merge",
+    about = "Merge decks from one database into another, skipping duplicates"
+)]
 struct Cli {
-    #[arg(long, help = "Source database (read-only) to copy decks and cards from")]
+    #[arg(
+        long,
+        help = "Source database (read-only) to copy decks and cards from"
+    )]
     from: String,
 
-    #[arg(long, help = "Destination database; mutated in place, a .bak backup is created first")]
+    #[arg(
+        long,
+        help = "Destination database; mutated in place, a .bak backup is created first"
+    )]
     into: String,
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
 
     if cli.from == cli.into {
         eprintln!("--from and --into must be different files");
-        std::process::exit(1);
+        exit(1);
     }
     if !Path::new(&cli.from).exists() {
         eprintln!("Source database not found: {}", cli.from);
-        std::process::exit(1);
+        exit(1);
     }
     if !Path::new(&cli.into).exists() {
         eprintln!("Destination database not found: {}", cli.into);
-        std::process::exit(1);
+        exit(1);
     }
 
     let bak = format!("{}.bak", cli.into);
-    fs::copy(&cli.into, &bak)?;
+    copy(&cli.into, &bak)?;
     println!("Backup created: {bak}");
 
     let src = Db::open_readonly(&cli.from)?;
@@ -42,7 +53,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let stats = merge(&src, &dst)?;
 
-    println!("Done. {} decks copied, {} skipped (duplicates), {} new cards added.", stats.copied, stats.skipped, stats.new_cards);
+    println!(
+        "Done. {} decks copied, {} skipped (duplicates), {} new cards added.",
+        stats.copied, stats.skipped, stats.new_cards
+    );
     Ok(())
 }
 
@@ -52,7 +66,7 @@ struct MergeStats {
     new_cards: u64,
 }
 
-fn merge(src: &Db, dst: &Db) -> Result<MergeStats, rusqlite::Error> {
+fn merge(src: &Db, dst: &Db) -> Result<MergeStats, SqlError> {
     let decks = {
         let mut stmt = src.connection().prepare(
             "SELECT provider_id, name, format, created_at, updated_at, source FROM decks ORDER BY provider_id",
@@ -89,14 +103,21 @@ fn merge(src: &Db, dst: &Db) -> Result<MergeStats, rusqlite::Error> {
         })?;
         for row in rows {
             let (deck_id, name, set, cn, count) = row?;
-            deck_cards.entry(deck_id).or_default().push((name, set, cn, count));
+            deck_cards
+                .entry(deck_id)
+                .or_default()
+                .push((name, set, cn, count));
         }
     }
 
     let conn = dst.connection();
     let tx = conn.unchecked_transaction()?;
 
-    let mut stats = MergeStats { copied: 0, skipped: 0, new_cards: 0 };
+    let mut stats = MergeStats {
+        copied: 0,
+        skipped: 0,
+        new_cards: 0,
+    };
 
     for (provider_id, name, format, created_at, updated_at, source) in &decks {
         tx.execute(
@@ -137,13 +158,17 @@ fn merge(src: &Db, dst: &Db) -> Result<MergeStats, rusqlite::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env::temp_dir;
+    use std::fs::remove_file;
+    use std::path::PathBuf;
+    use std::process::id;
 
-    fn tmp_db(name: &str) -> std::path::PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!("merge-test-{name}-{}.db", std::process::id()));
-        let _ = fs::remove_file(&p);
-        let _ = fs::remove_file(format!("{}-wal", p.display()));
-        let _ = fs::remove_file(format!("{}-shm", p.display()));
+    fn tmp_db(name: &str) -> PathBuf {
+        let mut p = temp_dir();
+        p.push(format!("merge-test-{name}-{}.db", id()));
+        let _ = remove_file(&p);
+        let _ = remove_file(format!("{}-wal", p.display()));
+        let _ = remove_file(format!("{}-shm", p.display()));
         p
     }
 
@@ -211,8 +236,8 @@ mod tests {
             .unwrap();
         assert_eq!(cards, 1);
 
-        let _ = fs::remove_file(&src_path);
-        let _ = fs::remove_file(&dst_path);
+        let _ = remove_file(&src_path);
+        let _ = remove_file(&dst_path);
     }
 
     #[test]
@@ -239,7 +264,7 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
 
-        let _ = fs::remove_file(&src_path);
-        let _ = fs::remove_file(&dst_path);
+        let _ = remove_file(&src_path);
+        let _ = remove_file(&dst_path);
     }
 }

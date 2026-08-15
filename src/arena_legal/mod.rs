@@ -4,7 +4,11 @@ mod scryfall;
 pub use check::normalize_name;
 
 use std::collections::HashMap;
-use std::fmt;
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+
+use check::{check_card_all_formats, check_deck, check_single_card};
+use scryfall::{ScryfallCardEntry, load_oracle_cards};
 
 // ── Formats ──────────────────────────────────────────────────────────────────
 
@@ -70,8 +74,8 @@ pub struct CardCheck {
     pub legality: LegalityStatus,
 }
 
-impl fmt::Display for CardCheck {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for CardCheck {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         write!(
             f,
             "{} x{} — {}{}",
@@ -96,8 +100,8 @@ pub enum CardIssue {
     NotLegal { name: String, count: u32 },
 }
 
-impl fmt::Display for CardIssue {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for CardIssue {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotOnArena { name, count } => {
                 write!(f, "{name} x{count} — not available on Arena")
@@ -135,8 +139,8 @@ impl Validity {
     }
 }
 
-impl fmt::Display for Validity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for Validity {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Self::FullyLegal => write!(f, "Fully Legal"),
             Self::MostlyLegal { warnings } => {
@@ -160,8 +164,8 @@ pub struct DeckCheckResult {
     pub card_checks: Vec<CardCheck>,
 }
 
-impl fmt::Display for DeckCheckResult {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl Display for DeckCheckResult {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         writeln!(f, "Arena legality check: {}", self.format)?;
         writeln!(
             f,
@@ -190,36 +194,41 @@ impl fmt::Display for DeckCheckResult {
 // ── Arena Legal Engine ───────────────────────────────────────────────────────
 
 pub struct ArenaLegal {
-    cards: HashMap<String, scryfall::ScryfallCardEntry>,
+    cards: HashMap<String, ScryfallCardEntry>,
 }
 
 impl ArenaLegal {
     /// Load card data from cache or download fresh from Scryfall.
     /// Pass `refresh = true` to force re-download.
-    pub fn load(refresh: bool) -> Result<Self, Box<dyn std::error::Error>> {
-        let cards = scryfall::load_oracle_cards(refresh)?;
+    pub fn load(refresh: bool) -> Result<Self, Box<dyn Error>> {
+        let cards = load_oracle_cards(refresh)?;
         Ok(Self { cards })
     }
 
     /// Check a deck against an Arena format.
     /// `cards`: list of (card_name, count)
     pub fn check_deck(&self, cards: &[(String, u32)], format: ArenaFormat) -> DeckCheckResult {
-        check::check_deck(self, cards, format)
+        check_deck(self, cards, format)
     }
 
     /// Check a single card's legality in a given format.
     pub fn check_card(&self, name: &str, format: ArenaFormat) -> CardCheck {
-        check::check_single_card(self, name, 1, format)
+        check_single_card(self, name, 1, format)
     }
 
     /// Check a card's legality across multiple formats with a single name lookup.
-    pub fn check_card_all_formats(&self, name: &str, count: u32, formats: &[ArenaFormat]) -> Vec<CardCheck> {
-        check::check_card_all_formats(self, name, count, formats)
+    pub fn check_card_all_formats(
+        &self,
+        name: &str,
+        count: u32,
+        formats: &[ArenaFormat],
+    ) -> Vec<CardCheck> {
+        check_card_all_formats(self, name, count, formats)
     }
 
     /// Look up a card by name (normalized). Returns None if not found.
-    pub fn lookup(&self, name: &str) -> Option<&scryfall::ScryfallCardEntry> {
-        let normalized = check::normalize_name(name);
+    pub fn lookup(&self, name: &str) -> Option<&ScryfallCardEntry> {
+        let normalized = normalize_name(name);
         self.cards.get(&normalized)
     }
 }

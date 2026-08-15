@@ -1,15 +1,17 @@
 #![allow(dead_code)]
 
+use impersonate_rs::client::RequestBuilder;
+use serde::Deserialize;
+use serde_json::{from_str, to_string};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use std::sync::{LazyLock, Mutex, OnceLock};
-use std::thread;
+use std::thread::sleep;
 use std::time::{Duration, SystemTime};
-use impersonate_rs::client::RequestBuilder;
-use serde::Deserialize;
 
-use impersonate_rs::{Browser, Client, Response, Error as IRSError};
+use impersonate_rs::{Browser, Client, Error as IRSError, Response};
+use urlencoding::encode;
 
 use crate::card::clean_collector_number;
 use crate::db::Db;
@@ -226,7 +228,6 @@ impl Display for MoxfieldFormat {
     }
 }
 
-
 #[derive(Debug, Deserialize)]
 struct CardSearchResponse {
     #[serde(rename = "hasMore")]
@@ -345,14 +346,13 @@ struct MoxBoardCard {
     collector_number: String,
 }
 
-
 pub fn page_delay() {
     static LAST: OnceLock<Mutex<SystemTime>> = OnceLock::new();
     let lock = LAST.get_or_init(|| Mutex::new(SystemTime::now()));
     let mut last = lock.lock().unwrap();
     let elapsed = last.elapsed().unwrap_or_default();
     if elapsed < SEARCH_DELAY {
-        thread::sleep(SEARCH_DELAY - elapsed);
+        sleep(SEARCH_DELAY - elapsed);
     }
     *last = SystemTime::now();
 }
@@ -363,7 +363,7 @@ pub fn fetch_delay() {
     let mut last = lock.lock().unwrap();
     let elapsed = last.elapsed().unwrap_or_default();
     if elapsed < FETCH_DELAY {
-        thread::sleep(FETCH_DELAY - elapsed);
+        sleep(FETCH_DELAY - elapsed);
     }
     *last = SystemTime::now();
 }
@@ -457,24 +457,24 @@ impl MoxfieldQuery {
             format!("sortDirection={}", self.sort_direction),
         ];
         if let Some(ref v) = self.filter {
-            params.push(format!("filter={}", urlencoding::encode(v)));
+            params.push(format!("filter={}", encode(v)));
         }
         if let Some(ref v) = self.format {
-            params.push(format!("fmt={}", urlencoding::encode(&v.to_string().to_lowercase())));
+            params.push(format!("fmt={}", encode(&v.to_string().to_lowercase())));
         }
         if let Some(ref v) = self.hub_name {
-            params.push(format!("hubName={}", urlencoding::encode(v)));
+            params.push(format!("hubName={}", encode(v)));
         }
         if let Some(ref v) = self.deck_name {
-            params.push(format!("deckName={}", urlencoding::encode(v)));
+            params.push(format!("deckName={}", encode(v)));
         }
         if let Some(id) = commander_id {
-            params.push(format!("commanderCardId={}", urlencoding::encode(id)));
+            params.push(format!("commanderCardId={}", encode(id)));
         } else if let Some(ref v) = self.commander_card_id {
-            params.push(format!("commanderCardId={}", urlencoding::encode(v)));
+            params.push(format!("commanderCardId={}", encode(v)));
         }
         if let Some(ref v) = self.card_id {
-            params.push(format!("cardId={}", urlencoding::encode(v)));
+            params.push(format!("cardId={}", encode(v)));
         }
         params.join("&")
     }
@@ -484,15 +484,10 @@ pub struct MoxfieldAPI;
 
 impl MoxfieldAPI {
     fn client() -> Client {
-        Client::builder()
-            .impersonate(Browser::Chrome142)
-            .build()
+        Client::builder().impersonate(Browser::Chrome142).build()
     }
 
-    fn build_req(
-        client: &Client,
-        url: &str,
-    ) -> Result<RequestBuilder, IRSError> {
+    fn build_req(client: &Client, url: &str) -> Result<RequestBuilder, IRSError> {
         client
             .get(url)
             .header("Accept", "application/json, text/plain, */*")?
@@ -515,7 +510,7 @@ impl MoxfieldAPI {
                         if let Some(w) = wait {
                             w(delay);
                         } else {
-                            thread::sleep(delay);
+                            sleep(delay);
                         }
                         delay = delay.checked_mul(2).unwrap_or(Duration::from_secs(60));
                         continue;
@@ -535,7 +530,7 @@ impl MoxfieldAPI {
                     if let Some(w) = wait {
                         w(retry_after);
                     } else {
-                        thread::sleep(retry_after);
+                        sleep(retry_after);
                     }
                     delay = delay.checked_mul(2).unwrap_or(Duration::from_secs(60));
                     continue;
@@ -548,8 +543,12 @@ impl MoxfieldAPI {
         unreachable!()
     }
 
-    pub fn card_name_to_id(name: &str, wait: Option<&dyn Fn(Duration)>) -> Result<Option<String>, Box<dyn Error>> {
-        static CARD_ID_CACHE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    pub fn card_name_to_id(
+        name: &str,
+        wait: Option<&dyn Fn(Duration)>,
+    ) -> Result<Option<String>, Box<dyn Error>> {
+        static CARD_ID_CACHE: LazyLock<Mutex<HashMap<String, String>>> =
+            LazyLock::new(|| Mutex::new(HashMap::new()));
 
         let name = name.trim();
         if let Some(id) = CARD_ID_CACHE.lock().unwrap().get(name) {
@@ -560,14 +559,17 @@ impl MoxfieldAPI {
             &Self::client(),
             &format!(
                 "https://api2.moxfield.com/v2/cards/search?q={}&size=10",
-                urlencoding::encode(name)
+                encode(name)
             ),
             wait,
         )?;
         let status = resp.status();
         if status != 200 {
             let text = resp.text().unwrap_or_default();
-            return Err(format!("Moxfield API error {status} on card search '{name}': {text:.200}").into());
+            return Err(format!(
+                "Moxfield API error {status} on card search '{name}': {text:.200}"
+            )
+            .into());
         }
         let body: CardSearchResponse = resp.json()?;
         let lower = name.to_lowercase();
@@ -577,7 +579,10 @@ impl MoxfieldAPI {
             .find(|entry| entry.name.to_lowercase() == lower)
             .map(|entry| entry.id);
         if let Some(ref id) = id {
-            CARD_ID_CACHE.lock().unwrap().insert(name.to_owned(), id.clone());
+            CARD_ID_CACHE
+                .lock()
+                .unwrap()
+                .insert(name.to_owned(), id.clone());
         }
         Ok(id)
     }
@@ -605,8 +610,15 @@ impl MoxfieldAPI {
                 let mut fmt_query = query.clone();
                 fmt_query.format = Some(f.clone());
                 Self::search_format(
-                    &client, &fmt_query, commander_id.as_deref(),
-                    wait, progress, cache, &mut all, &mut seen, limit,
+                    &client,
+                    &fmt_query,
+                    commander_id.as_deref(),
+                    wait,
+                    progress,
+                    cache,
+                    &mut all,
+                    &mut seen,
+                    limit,
                 )?;
             }
             None => {
@@ -617,8 +629,15 @@ impl MoxfieldAPI {
                     let mut fmt_query = query.clone();
                     fmt_query.format = Some(fmt.clone());
                     Self::search_format(
-                        &client, &fmt_query, commander_id.as_deref(),
-                        wait, progress, cache, &mut all, &mut seen, limit,
+                        &client,
+                        &fmt_query,
+                        commander_id.as_deref(),
+                        wait,
+                        progress,
+                        cache,
+                        &mut all,
+                        &mut seen,
+                        limit,
                     )?;
                 }
             }
@@ -682,7 +701,7 @@ impl MoxfieldAPI {
             if pages_cached.contains(&page) {
                 if let Some(db) = cache {
                     if let Ok(Some(json)) = db.get_cached_page(fp.as_ref().unwrap(), page) {
-                        if let Ok(decks) = serde_json::from_str::<Vec<DeckSummary>>(&json) {
+                        if let Ok(decks) = from_str::<Vec<DeckSummary>>(&json) {
                             if !decks.is_empty() {
                                 let remaining = limit.saturating_sub(all.len() as u32) as usize;
                                 for deck in decks.into_iter().take(remaining) {
@@ -707,7 +726,9 @@ impl MoxfieldAPI {
             let status = resp.status();
             if status != 200 {
                 let text = resp.text().unwrap_or_default();
-                return Err(format!("Moxfield API error {status} on page {page}: {text:.200}").into());
+                return Err(
+                    format!("Moxfield API error {status} on page {page}: {text:.200}").into(),
+                );
             }
             let search: MoxSearchResponse = resp.json()?;
             total_pages = Some(search.total_pages);
@@ -738,7 +759,7 @@ impl MoxfieldAPI {
 
             if let Some(ref fp) = fp {
                 if let Some(db) = cache {
-                    if let Ok(summaries_json) = serde_json::to_string(&page_decks) {
+                    if let Ok(summaries_json) = to_string(&page_decks) {
                         if let Some(tp) = total_pages {
                             let _ = db.save_search_query(fp, tp);
                         }
@@ -755,7 +776,10 @@ impl MoxfieldAPI {
         Ok(())
     }
 
-    pub fn fetch_deck(public_id: &str, wait: Option<&dyn Fn(Duration)>) -> Result<DeckDetail, Box<dyn Error>> {
+    pub fn fetch_deck(
+        public_id: &str,
+        wait: Option<&dyn Fn(Duration)>,
+    ) -> Result<DeckDetail, Box<dyn Error>> {
         fetch_delay();
         let resp = Self::send_with_retry(
             &Self::client(),
@@ -765,7 +789,10 @@ impl MoxfieldAPI {
         let status = resp.status();
         if status != 200 {
             let text = resp.text().unwrap_or_default();
-            return Err(format!("Moxfield API error {status} fetching deck '{public_id}': {text:.200}").into());
+            return Err(format!(
+                "Moxfield API error {status} fetching deck '{public_id}': {text:.200}"
+            )
+            .into());
         }
         let raw: MoxRawDeckDetail = resp.json()?;
 
@@ -833,6 +860,10 @@ mod tests {
     #[test]
     fn commander_is_last() {
         assert_eq!(ALL_FORMATS.last(), Some(&MoxfieldFormat::Commander));
-        assert!(ALL_FORMATS.windows(2).all(|w| w[0] != MoxfieldFormat::Commander));
+        assert!(
+            ALL_FORMATS
+                .windows(2)
+                .all(|w| w[0] != MoxfieldFormat::Commander)
+        );
     }
 }
