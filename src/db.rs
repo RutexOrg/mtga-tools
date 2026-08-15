@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Write, stderr, stdin};
 use std::path::Path;
 
 
@@ -11,7 +10,7 @@ use strum::{Display, EnumString};
 use crate::card::CardEntry;
 use crate::share::DeckDetail;
 
-const SCHEMA_VERSION: u32 = 6;
+const SCHEMA_VERSION: u32 = 7;
 
 pub struct Db {
     conn: Connection,
@@ -60,55 +59,36 @@ impl Db {
             .unwrap_or(0);
 
         if version == SCHEMA_VERSION {
-            // Migrations for existing DBs (safe to run every time)
-            conn.execute_batch(r#"
-                CREATE INDEX IF NOT EXISTS idx_deck_cards_deck_id ON deck_cards(deck_id);
-                CREATE INDEX IF NOT EXISTS idx_deck_cards_card_id ON deck_cards(card_id);
-                CREATE INDEX IF NOT EXISTS idx_cards_set_cn ON cards("set", cn);
-                CREATE TABLE IF NOT EXISTS search_queries (
-                    fingerprint TEXT PRIMARY KEY,
-                    query_json TEXT NOT NULL,
-                    total_pages INTEGER NOT NULL DEFAULT 0,
-                    expires_at INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS search_pages (
-                    fingerprint TEXT NOT NULL REFERENCES search_queries(fingerprint),
-                    page_number INTEGER NOT NULL,
-                    summaries_json TEXT NOT NULL,
-                    PRIMARY KEY (fingerprint, page_number)
-                );
-            "#)?;
+            // Idempotent migrations, safe to run on every open.
+            Self::run_runtime_migrations(&conn)?;
             return Ok(Self { conn });
         }
 
-        eprintln!("Database schema version mismatch (got {version}, expected {SCHEMA_VERSION}).");
-        eprint!("Recreate database? [y/N] ");
-        stderr().flush().ok();
-
-        let mut answer = String::new();
-        stdin().read_line(&mut answer).ok();
-
-        if !answer.trim_start().to_lowercase().starts_with('y') {
-            println!("Database schema missmatch, cannot continue. Exiting now...");
+        if version > SCHEMA_VERSION {
+            eprintln!(
+                "Database schema version {version} is newer than supported ({SCHEMA_VERSION}). Please update the program."
+            );
             std::process::exit(1);
         }
 
-        let mut backup_path = path.to_path_buf();
-        let backup_suffix = SCHEMA_VERSION.saturating_sub(version);
-        backup_path.set_file_name(format!(
-            "{}.{}.back",
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .unwrap_or("database"),
-            backup_suffix
-        ));
+        eprintln!("Migrating database schema from v{version} to v{SCHEMA_VERSION}...");
 
-        if let Err(err) = fs::copy(path, &backup_path) {
-            eprintln!("Failed to create database backup at {}: {err}", backup_path.display());
+        if version > 0 {
+            let mut backup_path = path.to_path_buf();
+            let backup_suffix = SCHEMA_VERSION.saturating_sub(version);
+            backup_path.set_file_name(format!(
+                "{}.{}.back",
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("database"),
+                backup_suffix
+            ));
+            if let Err(err) = fs::copy(path, &backup_path) {
+                eprintln!("Failed to create database backup at {}: {err}", backup_path.display());
+            }
         }
 
-        conn.execute_batch("DROP TABLE IF EXISTS deck_cards; DROP TABLE IF EXISTS cards; DROP TABLE IF EXISTS decks;")?;
-        Self::create_tables(&conn)?;
+        migrate(&conn, version)?;
         Ok(Self { conn })
     }
 
@@ -119,10 +99,10 @@ impl Db {
         Ok(Self { conn })
     }
 
-    fn create_tables(conn: &Connection) -> Result<(), Error> {
+    fn run_runtime_migrations(conn: &Connection) -> Result<(), Error> {
         conn.execute_batch(
             r#"
-                CREATE TABLE decks (
+                CREATE TABLE IF NOT EXISTS decks (
                     provider_id     TEXT PRIMARY KEY,
                     name            TEXT NOT NULL,
                     format          TEXT NOT NULL,
@@ -131,7 +111,7 @@ impl Db {
                     source          TEXT DEFAULT NULL
                 );
 
-                CREATE TABLE cards (
+                CREATE TABLE IF NOT EXISTS cards (
                     id              INTEGER PRIMARY KEY AUTOINCREMENT,
                     name            TEXT NOT NULL,
                     [set]           TEXT NOT NULL,
@@ -139,7 +119,7 @@ impl Db {
                     UNIQUE([set], cn)
                 );
 
-                CREATE TABLE deck_cards (
+                CREATE TABLE IF NOT EXISTS deck_cards (
                     deck_id         TEXT NOT NULL REFERENCES decks(provider_id),
                     card_id         INTEGER NOT NULL REFERENCES cards(id),
                     count           INTEGER NOT NULL DEFAULT 1,
@@ -147,14 +127,13 @@ impl Db {
                 );
 
                 CREATE TABLE IF NOT EXISTS "queries" (
-                    "id" INTEGER PRIMARY KEY AUTOINCREMENT, 
-                    "query" VARCHAR(50) NULL DEFAULT NULL, 
+                    "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+                    "query" VARCHAR(50) NULL DEFAULT NULL,
                     "type" VARCHAR(10) NULL DEFAULT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS search_queries (
                     fingerprint TEXT PRIMARY KEY,
-                    query_json TEXT NOT NULL,
                     total_pages INTEGER NOT NULL DEFAULT 0,
                     expires_at INTEGER NOT NULL
                 );
@@ -165,9 +144,17 @@ impl Db {
                     summaries_json TEXT NOT NULL,
                     PRIMARY KEY (fingerprint, page_number)
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_deck_cards_deck_id ON deck_cards(deck_id);
+                CREATE INDEX IF NOT EXISTS idx_deck_cards_card_id ON deck_cards(card_id);
+                CREATE INDEX IF NOT EXISTS idx_cards_set_cn ON cards("set", cn);
             "#,
         )?;
+        Ok(())
+    }
 
+    fn create_tables(conn: &Connection) -> Result<(), Error> {
+        Self::run_runtime_migrations(conn)?;
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         Ok(())
     }
@@ -424,11 +411,11 @@ impl Db {
         }
     }
 
-    pub fn save_search_query(&self, fingerprint: &str, query_json: &str, total_pages: u32) -> Result<(), Error> {
+    pub fn save_search_query(&self, fingerprint: &str, total_pages: u32) -> Result<(), Error> {
         let now = Self::search_clock();
         self.conn.execute(
-            "INSERT OR REPLACE INTO search_queries (fingerprint, query_json, total_pages, expires_at) VALUES (?1, ?2, ?3, ?4)",
-            params![fingerprint, query_json, total_pages, now + 86400],
+            "INSERT OR REPLACE INTO search_queries (fingerprint, total_pages, expires_at) VALUES (?1, ?2, ?3)",
+            params![fingerprint, total_pages, now + 86400],
         )?;
         Ok(())
     }
@@ -459,5 +446,259 @@ impl Db {
             params![fingerprint, page, summaries_json],
         )?;
         Ok(())
+    }
+}
+
+/// Step the schema forward to `SCHEMA_VERSION`, preserving user data
+/// (decks, cards, deck_cards, queries). Only the ephemeral search cache is
+/// rebuilt.
+fn migrate(conn: &Connection, from: u32) -> Result<(), Error> {
+    // Ensure the full base schema exists (core tables, indexes, cache tables).
+    // Every CREATE is IF NOT EXISTS, so existing rows are preserved.
+    Db::create_tables(conn)?;
+
+    // v6 -> v7: the search cache was reworked (fingerprint is now a canonical
+    // encoding of the raw query parameters, query_json column removed). The
+    // cache is ephemeral, so rebuild these tables; decks/cards stay intact.
+    if from == 6 {
+        conn.execute_batch(r#"
+            DROP TABLE IF EXISTS search_pages;
+            DROP TABLE IF EXISTS search_queries;
+            CREATE TABLE search_queries (
+                fingerprint TEXT PRIMARY KEY,
+                total_pages INTEGER NOT NULL DEFAULT 0,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE search_pages (
+                fingerprint TEXT NOT NULL REFERENCES search_queries(fingerprint),
+                page_number INTEGER NOT NULL,
+                summaries_json TEXT NOT NULL,
+                PRIMARY KEY (fingerprint, page_number)
+            );
+        "#)?;
+    }
+
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_path(name: &str) -> std::path::PathBuf {
+        let mut p = std::env::temp_dir();
+        p.push(format!("mtga-db-test-{name}-{}.db", std::process::id()));
+        let _ = fs::remove_file(&p);
+        let _ = fs::remove_file(format!("{}-wal", p.display()));
+        let _ = fs::remove_file(format!("{}-shm", p.display()));
+        p
+    }
+
+    fn seed_decks_cards(conn: &Connection) {
+        conn.execute_batch(r#"
+            CREATE TABLE decks (
+                provider_id     TEXT PRIMARY KEY,
+                name            TEXT NOT NULL,
+                format          TEXT NOT NULL,
+                created_at      TEXT NOT NULL,
+                updated_at      TEXT NOT NULL,
+                source          TEXT DEFAULT NULL
+            );
+            CREATE TABLE cards (
+                id              INTEGER PRIMARY KEY AUTOINCREMENT,
+                name            TEXT NOT NULL,
+                [set]           TEXT NOT NULL,
+                cn              TEXT NOT NULL,
+                UNIQUE([set], cn)
+            );
+            CREATE TABLE deck_cards (
+                deck_id         TEXT NOT NULL REFERENCES decks(provider_id),
+                card_id         INTEGER NOT NULL REFERENCES cards(id),
+                count           INTEGER NOT NULL DEFAULT 1,
+                PRIMARY KEY (deck_id, card_id)
+            );
+            CREATE TABLE "queries" (
+                "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+                "query" VARCHAR(50) NULL DEFAULT NULL,
+                "type" VARCHAR(10) NULL DEFAULT NULL
+            );
+        "#)
+        .unwrap();
+        conn.execute(
+            "INSERT INTO decks VALUES ('d1','Deck A','Commander','2024-01-01','2024-01-02','Moxfield')",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO cards (name, [set], cn) VALUES ('Sol Ring','CMD','1')", [])
+            .unwrap();
+        conn.execute("INSERT INTO deck_cards VALUES ('d1', 1, 2)", []).unwrap();
+        conn.execute("INSERT INTO queries (query, type) VALUES ('sol ring','card')", [])
+            .unwrap();
+    }
+
+    /// Old v6 schema: search cache tables carry the legacy `query_json` column.
+    fn seed_legacy_v6(conn: &Connection) {
+        seed_decks_cards(conn);
+        conn.execute_batch(r#"
+            CREATE TABLE search_queries (
+                fingerprint TEXT PRIMARY KEY,
+                query_json TEXT NOT NULL,
+                total_pages INTEGER NOT NULL DEFAULT 0,
+                expires_at INTEGER NOT NULL
+            );
+            CREATE TABLE search_pages (
+                fingerprint TEXT NOT NULL REFERENCES search_queries(fingerprint),
+                page_number INTEGER NOT NULL,
+                summaries_json TEXT NOT NULL,
+                PRIMARY KEY (fingerprint, page_number)
+            );
+        "#)
+        .unwrap();
+        conn.execute(
+            "INSERT INTO search_queries VALUES ('legacy-fp','legacy-query-json',3,9999999999)",
+            [],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO search_pages VALUES ('legacy-fp', 1, '[]')", []).unwrap();
+        conn.pragma_update(None, "user_version", 6).unwrap();
+    }
+
+    fn search_columns(conn: &Connection, table: &str) -> Vec<String> {
+        conn.prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(1))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn migrates_v6_preserving_user_data() {
+        let path = tmp_path("v6");
+        {
+            let conn = Connection::open(&path).unwrap();
+            seed_legacy_v6(&conn);
+        }
+
+        let db = Db::open(&path).unwrap();
+        let conn = db.connection();
+
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM decks", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM cards", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM deck_cards", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM queries", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+
+        assert_eq!(
+            search_columns(conn, "search_queries"),
+            vec!["fingerprint", "total_pages", "expires_at"]
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM search_queries", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM search_pages", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn migrates_v5_preserving_user_data() {
+        let path = tmp_path("v5");
+        {
+            let conn = Connection::open(&path).unwrap();
+            seed_decks_cards(&conn);
+            conn.pragma_update(None, "user_version", 5).unwrap();
+        }
+
+        let db = Db::open(&path).unwrap();
+        let conn = db.connection();
+
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM decks", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM cards", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM deck_cards", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM queries", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+
+        assert_eq!(
+            search_columns(conn, "search_queries"),
+            vec!["fingerprint", "total_pages", "expires_at"]
+        );
+    }
+
+    #[test]
+    fn opens_fresh_database() {
+        let path = tmp_path("fresh");
+        let db = Db::open(&path).unwrap();
+        let conn = db.connection();
+
+        let version: u32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(
+            search_columns(conn, "search_queries"),
+            vec!["fingerprint", "total_pages", "expires_at"]
+        );
+    }
+
+    #[test]
+    fn cache_roundtrip_without_query_json() {
+        let path = tmp_path("cache");
+        let db = Db::open(&path).unwrap();
+        db.save_search_query("raw-fp", 5).unwrap();
+        db.save_cached_page("raw-fp", 2, "[{\"id\":\"x\"}]").unwrap();
+
+        let page_ids = db.get_fetched_page_ids("raw-fp").unwrap();
+        assert_eq!(page_ids, vec![2]);
+        assert_eq!(
+            db.get_cached_page("raw-fp", 2).unwrap().unwrap(),
+            "[{\"id\":\"x\"}]"
+        );
+        assert_eq!(db.get_cached_search("raw-fp").unwrap(), Some(5));
     }
 }

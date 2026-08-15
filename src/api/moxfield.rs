@@ -303,13 +303,35 @@ impl Default for MoxfieldQuery {
 }
 
 impl MoxfieldQuery {
-    pub fn fingerprint(&self) -> String {
-        format!(
-            "f={:?}&fmt={:?}&h={:?}&n={:?}&c={:?}&cc={:?}&ci={:?}&st={:?}&sd={:?}",
-            self.filter, self.format, self.hub_name, self.deck_name,
-            self.commander, self.commander_card_id, self.card_id,
-            self.sort_type, self.sort_direction,
-        )
+    /// Canonical encoding of the raw search parameters, exactly as they are
+    /// sent to the API (paginating parameters excluded). Used both to build
+    /// the request URL and as the cache fingerprint.
+    pub fn search_params(&self, commander_id: Option<&str>) -> String {
+        let mut params = vec![
+            format!("sortType={}", self.sort_type),
+            format!("sortDirection={}", self.sort_direction),
+        ];
+        if let Some(ref v) = self.filter {
+            params.push(format!("filter={}", urlencoding::encode(v)));
+        }
+        if let Some(ref v) = self.format {
+            params.push(format!("fmt={}", urlencoding::encode(&v.to_string().to_lowercase())));
+        }
+        if let Some(ref v) = self.hub_name {
+            params.push(format!("hubName={}", urlencoding::encode(v)));
+        }
+        if let Some(ref v) = self.deck_name {
+            params.push(format!("deckName={}", urlencoding::encode(v)));
+        }
+        if let Some(id) = commander_id {
+            params.push(format!("commanderCardId={}", urlencoding::encode(id)));
+        } else if let Some(ref v) = self.commander_card_id {
+            params.push(format!("commanderCardId={}", urlencoding::encode(v)));
+        }
+        if let Some(ref v) = self.card_id {
+            params.push(format!("cardId={}", urlencoding::encode(v)));
+        }
+        params.join("&")
     }
 }
 
@@ -433,7 +455,8 @@ impl MoxfieldAPI {
             .transpose()?
             .flatten();
 
-        let fp = cache.map(|_| query.fingerprint());
+        let search_query = query.search_params(commander_id.as_deref());
+        let fp = cache.map(|_| search_query.clone());
         let pages_cached: HashSet<u32> = if let Some(ref fp) = fp {
             cache.unwrap().get_fetched_page_ids(fp).unwrap_or_default().into_iter().collect()
         } else {
@@ -462,29 +485,9 @@ impl MoxfieldAPI {
             }
 
             page_delay();
-            let mut url = format!(
-                "https://api2.moxfield.com/v2/decks/search?pageNumber={page}&pageSize={PAGE_SIZE}&sortType={}&sortDirection={}", query.sort_type, query.sort_direction
+            let url = format!(
+                "https://api2.moxfield.com/v2/decks/search?pageNumber={page}&pageSize={PAGE_SIZE}&{search_query}"
             );
-            if let Some(ref v) = query.filter {
-                url += &format!("&filter={}", urlencoding::encode(v));
-            }
-            if let Some(ref v) = query.format {
-                url += &format!("&fmt={}", urlencoding::encode(&v.to_string().to_lowercase()));
-            }
-            if let Some(ref v) = query.hub_name {
-                url += &format!("&hubName={}", urlencoding::encode(v));
-            }
-            if let Some(ref v) = query.deck_name {
-                url += &format!("&deckName={}", urlencoding::encode(v));
-            }
-            if let Some(ref v) = commander_id {
-                url += &format!("&commanderCardId={}", urlencoding::encode(v));
-            } else if let Some(ref v) = query.commander_card_id {
-                url += &format!("&commanderCardId={}", urlencoding::encode(v));
-            }
-            if let Some(ref v) = query.card_id {
-                url += &format!("&cardId={}", urlencoding::encode(v));
-            }
 
             let resp = Self::send_with_retry(&client, &url, wait)?;
             let status = resp.status();
@@ -520,7 +523,7 @@ impl MoxfieldAPI {
             if let Some(ref fp) = fp {
                 if let Some(db) = cache {
                     if let Ok(summaries_json) = serde_json::to_string(&page_decks) {
-                        let _ = db.save_search_query(fp, &query.fingerprint(), total_pages);
+                        let _ = db.save_search_query(fp, total_pages);
                         let _ = db.save_cached_page(fp, page, &summaries_json);
                     }
                 }
