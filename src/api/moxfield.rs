@@ -230,9 +230,9 @@ impl Display for MoxfieldFormat {
 
 #[derive(Debug, Deserialize)]
 struct CardSearchResponse {
-    #[serde(rename = "hasMore")]
+    #[serde(rename = "hasMore", default)]
     has_more: bool,
-    #[serde(rename = "totalCards")]
+    #[serde(rename = "totalCards", default)]
     total_cards: u64,
     data: Vec<CardSearchEntry>,
 }
