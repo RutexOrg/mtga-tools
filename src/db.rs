@@ -9,9 +9,8 @@ use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString};
 
 use crate::card::{CardEntry, normalize_name};
+use crate::migration::{SCHEMA_VERSION, migrate, run_runtime_migrations};
 use crate::share::DeckDetail;
-
-const SCHEMA_VERSION: u32 = 7;
 
 pub struct Db {
     conn: Connection,
@@ -60,7 +59,7 @@ impl Db {
 
         if version == SCHEMA_VERSION {
             // Idempotent migrations, safe to run on every open.
-            Self::run_runtime_migrations(&conn)?;
+            run_runtime_migrations(&conn)?;
             return Ok(Self { conn });
         }
 
@@ -99,66 +98,6 @@ impl Db {
         let conn = Connection::open_with_flags(path, flags)?;
         conn.execute_batch("PRAGMA busy_timeout=5000;")?;
         Ok(Self { conn })
-    }
-
-    fn run_runtime_migrations(conn: &Connection) -> Result<(), Error> {
-        conn.execute_batch(
-            r#"
-                CREATE TABLE IF NOT EXISTS decks (
-                    provider_id     TEXT PRIMARY KEY,
-                    name            TEXT NOT NULL,
-                    format          TEXT NOT NULL,
-                    created_at      TEXT NOT NULL,
-                    updated_at      TEXT NOT NULL,
-                    source          TEXT DEFAULT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS cards (
-                    id              INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name            TEXT NOT NULL,
-                    [set]           TEXT NOT NULL,
-                    cn              TEXT NOT NULL,
-                    UNIQUE([set], cn)
-                );
-
-                CREATE TABLE IF NOT EXISTS deck_cards (
-                    deck_id         TEXT NOT NULL REFERENCES decks(provider_id),
-                    card_id         INTEGER NOT NULL REFERENCES cards(id),
-                    count           INTEGER NOT NULL DEFAULT 1,
-                    PRIMARY KEY (deck_id, card_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS "queries" (
-                    "id" INTEGER PRIMARY KEY AUTOINCREMENT,
-                    "query" VARCHAR(50) NULL DEFAULT NULL,
-                    "type" VARCHAR(10) NULL DEFAULT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS search_queries (
-                    fingerprint TEXT PRIMARY KEY,
-                    total_pages INTEGER NOT NULL DEFAULT 0,
-                    expires_at INTEGER NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS search_pages (
-                    fingerprint TEXT NOT NULL REFERENCES search_queries(fingerprint),
-                    page_number INTEGER NOT NULL,
-                    summaries_json TEXT NOT NULL,
-                    PRIMARY KEY (fingerprint, page_number)
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_deck_cards_deck_id ON deck_cards(deck_id);
-                CREATE INDEX IF NOT EXISTS idx_deck_cards_card_id ON deck_cards(card_id);
-                CREATE INDEX IF NOT EXISTS idx_cards_set_cn ON cards("set", cn);
-            "#,
-        )?;
-        Ok(())
-    }
-
-    fn create_tables(conn: &Connection) -> Result<(), Error> {
-        Self::run_runtime_migrations(conn)?;
-        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        Ok(())
     }
 
     pub fn insert_deck(&self, deck: &DeckDetail) -> Result<(), Error> {
@@ -468,44 +407,10 @@ impl Db {
     }
 }
 
-/// Step the schema forward to `SCHEMA_VERSION`, preserving user data
-/// (decks, cards, deck_cards, queries). Only the ephemeral search cache is
-/// rebuilt.
-fn migrate(conn: &Connection, from: u32) -> Result<(), Error> {
-    // Ensure the full base schema exists (core tables, indexes, cache tables).
-    // Every CREATE is IF NOT EXISTS, so existing rows are preserved.
-    Db::create_tables(conn)?;
-
-    // v6 -> v7: the search cache was reworked (fingerprint is now a canonical
-    // encoding of the raw query parameters, query_json column removed). The
-    // cache is ephemeral, so rebuild these tables; decks/cards stay intact.
-    if from == 6 {
-        conn.execute_batch(
-            r#"
-            DROP TABLE IF EXISTS search_pages;
-            DROP TABLE IF EXISTS search_queries;
-            CREATE TABLE search_queries (
-                fingerprint TEXT PRIMARY KEY,
-                total_pages INTEGER NOT NULL DEFAULT 0,
-                expires_at INTEGER NOT NULL
-            );
-            CREATE TABLE search_pages (
-                fingerprint TEXT NOT NULL REFERENCES search_queries(fingerprint),
-                page_number INTEGER NOT NULL,
-                summaries_json TEXT NOT NULL,
-                PRIMARY KEY (fingerprint, page_number)
-            );
-        "#,
-        )?;
-    }
-
-    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::migration::is_without_rowid;
     use std::env::temp_dir;
     use std::fs::remove_file;
     use std::path::PathBuf;
@@ -642,6 +547,7 @@ mod tests {
                 .unwrap(),
             1
         );
+        assert!(is_without_rowid(conn, "deck_cards").unwrap());
         assert_eq!(
             conn.query_row("SELECT COUNT(*) FROM queries", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
