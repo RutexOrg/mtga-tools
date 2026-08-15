@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::exit;
 
 use clap::Parser;
-use rusqlite::{Error as SqlError, params};
+use rusqlite::{Connection, Error as SqlError, OpenFlags, params};
 
 use mtga_tools::db::Db;
 
@@ -44,6 +44,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         exit(1);
     }
 
+    let from_version = schema_version(&cli.from)?;
+    let into_version = schema_version(&cli.into)?;
+    if from_version != into_version {
+        eprintln!(
+            "Schema version mismatch: {} is schema v{from_version}, {} is schema v{into_version}. Migrate both databases to the same schema version before merging.",
+            cli.from, cli.into
+        );
+        exit(1);
+    }
+
     let bak = format!("{}.bak", cli.into);
     copy(&cli.into, &bak)?;
     println!("Backup created: {bak}");
@@ -64,6 +74,14 @@ struct MergeStats {
     copied: u64,
     skipped: u64,
     new_cards: u64,
+}
+
+fn schema_version(path: &str) -> Result<u32, SqlError> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.pragma_query_value(None, "user_version", |row| row.get(0))
 }
 
 fn merge(src: &Db, dst: &Db) -> Result<MergeStats, SqlError> {
