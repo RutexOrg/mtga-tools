@@ -230,8 +230,8 @@ impl Display for MoxfieldFormat {
 
 #[derive(Debug, Deserialize)]
 struct CardSearchResponse {
-    #[serde(rename = "hasMore", default)]
-    has_more: bool,
+    #[serde(rename = "hasMore")]
+    has_more: Option<bool>,
     #[serde(rename = "totalCards", default)]
     total_cards: u64,
     data: Vec<CardSearchEntry>,
@@ -571,7 +571,15 @@ impl MoxfieldAPI {
             )
             .into());
         }
-        let body: CardSearchResponse = resp.json()?;
+        let body = resp.text()?;
+        if let Ok(search) = from_str::<CardSearchResponse>(&body) {
+            if search.has_more.is_none() {
+                eprintln!("[card_name_to_id] response missing `hasMore` for '{name}':\n{body}");
+            }
+        } else {
+            eprintln!("[card_name_to_id] failed to parse response for '{name}':\n{body}");
+        }
+        let body: CardSearchResponse = from_str(&body)?;
         let lower = name.to_lowercase();
         let id = body
             .data
