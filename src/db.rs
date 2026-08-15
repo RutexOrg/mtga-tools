@@ -202,18 +202,23 @@ impl Db {
         if ids.is_empty() {
             return Ok(HashSet::new());
         }
-        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!("SELECT provider_id FROM decks WHERE provider_id IN ({placeholders})");
-        let mut stmt = self.conn.prepare(&sql)?;
-        let params: Vec<Box<dyn ToSql>> = ids
-            .iter()
-            .map(|id| Box::new(*id) as Box<dyn ToSql>)
-            .collect();
-        let param_refs: Vec<&dyn ToSql> = params.iter().map(|p| p.as_ref()).collect();
-        let set = stmt
-            .query_map(param_refs.as_slice(), |row| row.get::<_, String>(0))?
-            .collect::<Result<HashSet<_>, _>>()?;
-        Ok(set)
+        let mut result = HashSet::new();
+        for chunk in ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql =
+                format!("SELECT provider_id FROM decks WHERE provider_id IN ({placeholders})");
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params: Vec<Box<dyn ToSql>> = chunk
+                .iter()
+                .map(|id| Box::new(*id) as Box<dyn ToSql>)
+                .collect();
+            let param_refs: Vec<&dyn ToSql> = params.iter().map(|p| p.as_ref()).collect();
+            let set = stmt
+                .query_map(param_refs.as_slice(), |row| row.get::<_, String>(0))?
+                .collect::<Result<HashSet<_>, _>>()?;
+            result.extend(set);
+        }
+        Ok(result)
     }
 
     pub fn replace_cards(&self, provider_id: &str, cards: &[CardEntry]) -> Result<(), Error> {
@@ -332,36 +337,37 @@ impl Db {
         if ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-        let sql = format!(
-            "SELECT dc.deck_id, c.name, c.\"set\", c.cn, dc.count FROM deck_cards dc
-             JOIN cards c ON c.id = dc.card_id
-             WHERE dc.deck_id IN ({placeholders})
-             ORDER BY dc.deck_id"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let params: Vec<Box<dyn ToSql>> = ids
-            .iter()
-            .map(|id| Box::new(*id) as Box<dyn ToSql>)
-            .collect();
-        let param_refs: Vec<&dyn ToSql> = params.iter().map(|p| p.as_ref()).collect();
-
-        let rows = stmt.query_map(param_refs.as_slice(), |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                CardEntry::new(
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, i32>(4)?.max(0) as u32,
-                ),
-            ))
-        })?;
-
         let mut result: HashMap<String, Vec<CardEntry>> = HashMap::new();
-        for row in rows {
-            let (deck_id, card) = row?;
-            result.entry(deck_id).or_default().push(card);
+        for chunk in ids.chunks(500) {
+            let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT dc.deck_id, c.name, c.\"set\", c.cn, dc.count FROM deck_cards dc
+                 JOIN cards c ON c.id = dc.card_id
+                 WHERE dc.deck_id IN ({placeholders})
+                 ORDER BY dc.deck_id"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params: Vec<Box<dyn ToSql>> = chunk
+                .iter()
+                .map(|id| Box::new(*id) as Box<dyn ToSql>)
+                .collect();
+            let param_refs: Vec<&dyn ToSql> = params.iter().map(|p| p.as_ref()).collect();
+
+            let rows = stmt.query_map(param_refs.as_slice(), |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    CardEntry::new(
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, i32>(4)?.max(0) as u32,
+                    ),
+                ))
+            })?;
+            for row in rows {
+                let (deck_id, card) = row?;
+                result.entry(deck_id).or_default().push(card);
+            }
         }
         Ok(result)
     }
