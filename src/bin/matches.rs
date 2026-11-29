@@ -41,6 +41,8 @@ enum Command {
         allow_errors: bool,
         #[arg(long)]
         skip_arena: bool,
+        #[arg(long, short = 'v')]
+        json_path: Option<String>,
     },
     Show {
         provider_id: String,
@@ -50,8 +52,8 @@ enum Command {
 type SetCnMap = HashMap<(String, String), u32>;
 type NameMap = HashMap<String, u32>;
 
-fn load_collection() -> Result<(SetCnMap, NameMap), Box<dyn Error>> {
-    let data = read_to_string(COLLECTION_PATH)?;
+fn load_collection(json_path: Option<String>) -> Result<(SetCnMap, NameMap), Box<dyn Error>> {
+    let data = read_to_string(json_path.unwrap_or(COLLECTION_PATH.into()))?;
     let cards = CardEntry::from_collection_json(&data)?;
     let mut set_cn = SetCnMap::new();
     let mut by_name = NameMap::new();
@@ -264,8 +266,9 @@ fn list_matches(
     card_filters: &[String],
     allow_errors: bool,
     skip_arena: bool,
+    json_path: Option<String>
 ) -> Result<(), Box<dyn Error>> {
-    let (set_cn, by_name) = load_collection()?;
+    let (set_cn, by_name) = load_collection(json_path)?;
 
     let decks = db.get_all_decks()?;
     let deck_count = decks.len();
@@ -534,7 +537,7 @@ fn list_matches(
 }
 
 fn show_deck(db: &Db, provider_id: &str) -> Result<(), Box<dyn Error>> {
-    let (set_cn, by_name) = load_collection()?;
+    let (set_cn, by_name) = load_collection(None)?;
     let norm_cache = db.load_normalized_names()?;
     let decks = db.get_all_decks()?;
     let deck = decks
@@ -609,6 +612,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             card,
             allow_errors,
             skip_arena,
+            json_path
         } => list_matches(
             &cli.db,
             &db,
@@ -618,6 +622,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             &card,
             allow_errors,
             skip_arena,
+            json_path
         ),
         Command::Show { provider_id } => show_deck(&db, &provider_id),
     }
