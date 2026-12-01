@@ -11,7 +11,8 @@ pub(crate) fn run_runtime_migrations(conn: &Connection) -> Result<(), Error> {
                 format          TEXT NOT NULL,
                 created_at      TEXT NOT NULL,
                 updated_at      TEXT NOT NULL,
-                source          TEXT DEFAULT NULL
+                source          TEXT DEFAULT NULL,
+                total_cards     INTEGER
             );
 
             CREATE TABLE IF NOT EXISTS cards (
@@ -49,10 +50,17 @@ pub(crate) fn run_runtime_migrations(conn: &Connection) -> Result<(), Error> {
             );
 
             DROP INDEX IF EXISTS idx_deck_cards_deck_id;
-            DROP INDEX IF EXISTS idx_deck_cards_card_id;
+            CREATE INDEX IF NOT EXISTS idx_deck_cards_card_id ON deck_cards(card_id);
             CREATE INDEX IF NOT EXISTS idx_cards_set_cn ON cards("set", cn);
         "#,
     )?;
+    // Backfill total_cards for pre-existing databases (idempotent).
+    let _ = conn.execute("ALTER TABLE decks ADD COLUMN total_cards INTEGER", []);
+    let _ = conn.execute(
+        "UPDATE decks SET total_cards = (SELECT COALESCE(SUM(dc.count),0) FROM deck_cards dc WHERE dc.deck_id = decks.provider_id) WHERE total_cards IS NULL",
+        [],
+    );
+    let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_decks_total_cards ON decks(total_cards)", []);
     Ok(())
 }
 

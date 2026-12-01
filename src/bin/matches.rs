@@ -8,7 +8,7 @@ use std::thread::spawn;
 use clap::{ArgAction, Parser, Subcommand};
 use indicatif::ProgressBar;
 use rayon::prelude::*;
-use rusqlite::Row;
+use rusqlite::{Row, ToSql};
 
 use mtga_tools::arena_legal::{ArenaFormat, ArenaLegal, LegalityStatus};
 use mtga_tools::card::{CardEntry, normalize_name};
@@ -277,6 +277,18 @@ fn list_matches(
     let normalized_card_filters: Vec<String> =
         card_filters.iter().map(|c| normalize_name(c)).collect();
 
+    // Resolve card filters to concrete card ids up front so the producer can
+    // restrict the scan to decks containing all of them.
+    let mut card_filter_ids: Vec<Vec<i64>> = Vec::new();
+    for nf in &normalized_card_filters {
+        let ids = db.card_ids_matching_name(nf)?;
+        if ids.is_empty() {
+            println!("0 decks found.");
+            return Ok(());
+        }
+        card_filter_ids.push(ids);
+    }
+
     // Build deck lookup by provider_id
     let decks_by_id: HashMap<&str, &DeckInfo> =
         decks.iter().map(|d| (d.provider_id.as_str(), d)).collect();
@@ -284,16 +296,61 @@ fn list_matches(
     // ── Producer: single thread reads SQLite, sends decks through channel ──
     let (tx, rx) = sync_channel::<(String, Vec<CardEntry>)>(100);
 
+    let name_filter_clone = name_filter.clone();
+    let min_size_copy = min_size;
+
     let producer_path = db_path.to_string();
     let producer = spawn(move || -> Result<(), Box<dyn Error + Send + Sync>> {
         let pdb = Db::open_readonly(&producer_path)?;
-        let mut stmt = pdb.connection().prepare(
-            "SELECT dc.deck_id, c.name, c.\"set\", c.cn, dc.count FROM deck_cards dc
-             JOIN cards c ON c.id = dc.card_id
-             ORDER BY dc.deck_id",
-        )?;
 
-        let rows = stmt.query_map([], |row: &Row<'_>| {
+        // Build WHERE clauses and params inside the thread (avoids Clone issues).
+        let mut parts: Vec<String> = Vec::new();
+        let mut all_params: Vec<Box<dyn ToSql>> = Vec::new();
+
+        // When a card filter is present, the card-id subquery is already very
+        // selective; apply name/min-size in the scoring pass instead of adding
+        // more (potentially non-selective) deck-id subqueries.
+        if card_filter_ids.is_empty() {
+            if let Some(n) = &name_filter_clone {
+                parts.push(
+                    "dc.deck_id IN (SELECT provider_id FROM decks WHERE lower(name) LIKE lower(?))".to_string(),
+                );
+                all_params.push(Box::new(format!("%{}%", n)));
+            }
+
+            if let Some(ms) = min_size_copy {
+                parts.push(
+                    "dc.deck_id IN (SELECT provider_id FROM decks WHERE total_cards >= ?)".to_string(),
+                );
+                all_params.push(Box::new(ms as i64));
+            }
+        }
+
+        for ids in &card_filter_ids {
+            let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+            parts.push(format!(
+                "dc.deck_id IN (SELECT DISTINCT deck_id FROM deck_cards WHERE card_id IN ({}))",
+                placeholders
+            ));
+            for id in ids {
+                all_params.push(Box::new(*id));
+            }
+        }
+
+        let mut sql = String::from(
+            "SELECT dc.deck_id, c.name, c.\"set\", c.cn, dc.count FROM deck_cards dc
+             JOIN cards c ON c.id = dc.card_id",
+        );
+        if !parts.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&parts.join(" AND "));
+        }
+        sql.push_str(" ORDER BY dc.deck_id");
+
+        let param_refs: Vec<&dyn ToSql> = all_params.iter().map(|p| p.as_ref()).collect();
+
+        let mut stmt = pdb.connection().prepare(&sql)?;
+        let rows = stmt.query_map(param_refs.as_slice(), |row: &Row<'_>| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
@@ -602,6 +659,10 @@ fn show_deck(db: &Db, provider_id: &str) -> Result<(), Box<dyn Error>> {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let cli = Cli::parse();
+    // Ensure schema migrations and indexes (e.g. idx_deck_cards_card_id) are applied.
+    if let Err(e) = Db::open(&cli.db) {
+        eprintln!("Warning: could not apply schema migrations: {e}");
+    }
     let db = Db::open_readonly(&cli.db)?;
 
     match cli.command {

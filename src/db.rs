@@ -28,6 +28,7 @@ pub struct DeckInfo {
     pub name: String,
     pub format: String,
     pub source: Option<String>,
+    pub total_cards: Option<u32>,
 }
 
 impl DeckInfo {
@@ -96,7 +97,9 @@ impl Db {
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, Error> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(path, flags)?;
-        conn.execute_batch("PRAGMA busy_timeout=5000;")?;
+        conn.execute_batch(
+            "PRAGMA busy_timeout=5000; PRAGMA cache_size=-200000; PRAGMA mmap_size=1073741824;",
+        )?;
         Ok(Self { conn })
     }
 
@@ -193,6 +196,13 @@ impl Db {
             insert.execute(params![provider_id, card_ids[&(*set, *cn)], *count as i32])?;
         }
 
+        // Keep denormalized total_cards in sync.
+        let total: i64 = merged.values().map(|(_, c)| *c as i64).sum();
+        self.conn.execute(
+            "UPDATE decks SET total_cards = ?1 WHERE provider_id = ?2",
+            params![total, provider_id],
+        )?;
+
         Ok(())
     }
 
@@ -206,15 +216,16 @@ impl Db {
     }
 
     pub fn get_all_decks(&self) -> Result<Vec<DeckInfo>, Error> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT provider_id, name, format, source FROM decks ORDER BY provider_id")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT provider_id, name, format, source, total_cards FROM decks ORDER BY provider_id",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok(DeckInfo {
                 provider_id: row.get(0)?,
                 name: row.get(1)?,
                 format: row.get(2)?,
                 source: row.get(3)?,
+                total_cards: row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u32),
             })
         })?;
         rows.collect()
@@ -316,7 +327,7 @@ impl Db {
         let names: Vec<String> = stmt
             .query_map([], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
-
+ 
         let cache: HashMap<String, String> = names
             .into_iter()
             .map(|name| {
@@ -324,8 +335,24 @@ impl Db {
                 (name, norm)
             })
             .collect();
-
+ 
         Ok(cache)
+    }
+
+    /// Return card ids whose normalized name contains the given normalized filter.
+    pub fn card_ids_matching_name(&self, filter_norm: &str) -> Result<Vec<i64>, Error> {
+        let mut stmt = self.conn.prepare("SELECT id, name FROM cards")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut ids = Vec::new();
+        for row in rows {
+            let (id, name) = row?;
+            if normalize_name(&name).contains(filter_norm) {
+                ids.push(id);
+            }
+        }
+        Ok(ids)
     }
 
     pub fn upsert(&self, query: &str, query_type: &QueryType) -> Result<(), Error> {

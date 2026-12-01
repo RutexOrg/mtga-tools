@@ -167,6 +167,11 @@ fn merge(src: &Db, dst: &Db) -> Result<MergeStats, SqlError> {
                 params![provider_id, card_id, *count as i32],
             )?;
         }
+
+        tx.execute(
+            "UPDATE decks SET total_cards = (SELECT COALESCE(SUM(count),0) FROM deck_cards WHERE deck_id = ?1) WHERE provider_id = ?1",
+            params![provider_id],
+        )?;
     }
 
     tx.commit()?;
