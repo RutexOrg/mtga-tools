@@ -1,0 +1,116 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: mtga-tools-windows
+            binary: target/release/mtga-tools.exe
+            file_name: mtga-tools.exe
+            archive: mtga-tools-x86_64-pc-windows-msvc.zip
+            build_args: ""
+          - os: ubuntu-latest
+            artifact: mtga-tools-linux-musl
+            binary: target/x86_64-unknown-linux-musl/release/mtga-tools
+            file_name: mtga-tools
+            archive: mtga-tools-x86_64-unknown-linux-musl.zip
+            build_args: "--target x86_64-unknown-linux-musl"
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools clang libc++-dev libc++abi-dev zip
+          rustup target add x86_64-unknown-linux-musl
+
+      - name: Build
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          AR_x86_64_unknown_linux_musl: ar
+        run: cargo build --release ${{ matrix.build_args }}
+
+      - name: Verify static Linux binary
+        if: runner.os == 'Linux'
+        run: |
+          file "${{ matrix.binary }}"
+          if readelf -l "${{ matrix.binary }}" | grep -q INTERP; then
+            echo "::error::Linux binary is not statically linked"
+            exit 1
+          fi
+
+      - name: Prepare release asset
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "${{ matrix.binary }}" "dist/${{ matrix.file_name }}"
+
+      - name: Package release asset (Linux)
+        if: runner.os == 'Linux'
+        run: zip -j "dist/${{ matrix.archive }}" "dist/${{ matrix.file_name }}"
+
+      - name: Package release asset (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path "dist/${{ matrix.file_name }}" -DestinationPath "dist/${{ matrix.archive }}"
+
+      - name: Upload archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Generate release tag
+        id: vars
+        run: echo "tag=build-$(date -u +'%Y-%m-%d_%H-%M-%S')" >> "$GITHUB_OUTPUT"
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.vars.outputs.tag }}
+          name: ${{ steps.vars.outputs.tag }}
+          prerelease: true
+          make_latest: true
+          files: |
+            artifacts/mtga-tools-windows/mtga-tools-x86_64-pc-windows-msvc.zip
+            artifacts/mtga-tools-linux-musl/mtga-tools-x86_64-unknown-linux-musl.zip
+
+      - name: Cleanup old releases (keep last 10)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release list --limit 100 --json tagName,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[10:] | .[].tagName' \
+          | while read -r old_tag; do
+              echo "Deleting old release: $old_tag"
+              gh release delete "$old_tag" --yes --cleanup-tag
+            done
