@@ -20,6 +20,7 @@ pub(crate) fn run_runtime_migrations(conn: &Connection) -> Result<(), Error> {
                 name            TEXT NOT NULL,
                 [set]           TEXT NOT NULL,
                 cn              TEXT NOT NULL,
+                rarity          TEXT NOT NULL DEFAULT '',
                 UNIQUE([set], cn)
             );
 
@@ -56,11 +57,19 @@ pub(crate) fn run_runtime_migrations(conn: &Connection) -> Result<(), Error> {
     )?;
     // Backfill total_cards for pre-existing databases (idempotent).
     let _ = conn.execute("ALTER TABLE decks ADD COLUMN total_cards INTEGER", []);
+    // Store printing rarity when available (added on demand for existing DBs).
+    let _ = conn.execute(
+        "ALTER TABLE cards ADD COLUMN rarity TEXT NOT NULL DEFAULT ''",
+        [],
+    );
     let _ = conn.execute(
         "UPDATE decks SET total_cards = (SELECT COALESCE(SUM(dc.count),0) FROM deck_cards dc WHERE dc.deck_id = decks.provider_id) WHERE total_cards IS NULL",
         [],
     );
-    let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_decks_total_cards ON decks(total_cards)", []);
+    let _ = conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_decks_total_cards ON decks(total_cards)",
+        [],
+    );
     Ok(())
 }
 

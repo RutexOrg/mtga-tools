@@ -19,6 +19,7 @@ pub struct CardEntry {
     pub set: String,
     pub cn: String,
     pub count: u32,
+    pub rarity: String,
 }
 
 impl CardEntry {
@@ -33,7 +34,13 @@ impl CardEntry {
             set: set.into(),
             cn: cn.into(),
             count,
+            rarity: String::new(),
         }
+    }
+
+    pub fn with_rarity(mut self, rarity: impl Into<String>) -> Self {
+        self.rarity = rarity.into();
+        self
     }
 
     /// Key for deduplication: (set, cn).
@@ -114,6 +121,24 @@ pub fn clean_collector_number(raw: &str) -> String {
     base.chars().filter(|c| c.is_ascii_digit()).collect()
 }
 
+/// Basic lands are provided by Arena and never require wildcards to craft.
+pub fn is_basic_land_name(name: &str) -> bool {
+    matches!(
+        normalize_name(name).as_str(),
+        "plains"
+            | "island"
+            | "swamp"
+            | "mountain"
+            | "forest"
+            | "wastes"
+            | "snow-covered plains"
+            | "snow-covered island"
+            | "snow-covered swamp"
+            | "snow-covered mountain"
+            | "snow-covered forest"
+    )
+}
+
 // ── Conversions ─────────────────────────────────────────────────────────────
 
 impl From<&DeckCard> for CardEntry {
@@ -123,6 +148,7 @@ impl From<&DeckCard> for CardEntry {
             set: dc.set.to_uppercase(),
             cn: clean_collector_number(&dc.cn),
             count: dc.quantity,
+            rarity: dc.rarity.clone(),
         }
     }
 }
@@ -145,6 +171,7 @@ impl From<CollectionRaw> for CardEntry {
             set: c.set,
             cn: c.cn,
             count: c.count,
+            rarity: String::new(),
         }
     }
 }
@@ -178,6 +205,21 @@ impl TryFrom<DeckEntry> for CardEntry {
             set,
             cn,
             count: e.count,
+            rarity: String::new(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basic_land_names_are_recognized() {
+        assert!(is_basic_land_name("Island"));
+        assert!(is_basic_land_name("Snow-Covered Forest"));
+        assert!(is_basic_land_name("Wastes"));
+        assert!(!is_basic_land_name("Island Sanctuary"));
+        assert!(!is_basic_land_name("Sol Ring"));
     }
 }

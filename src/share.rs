@@ -76,4 +76,5 @@ pub struct DeckCard {
     pub set: String,
     pub cn: String,
     pub quantity: u32,
+    pub rarity: String,
 }

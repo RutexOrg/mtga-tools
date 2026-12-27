@@ -69,15 +69,13 @@ pub fn load_oracle_cards(
     if !refresh && cache_path.exists() && meta_path.exists() {
         let meta: CacheMeta = from_str(&read_to_string(&meta_path)?)?;
         if !is_stale(&meta) {
-            eprintln!(
-                "Using cached Scryfall data ({} cards, cached at {})",
-                meta.card_count, meta.cached_at
-            );
+            // Cached Scryfall data: {} cards, cached at {}
+            let _ = (meta.card_count, &meta.cached_at);
             return load_from_cache(&cache_path);
         }
-        eprintln!("Scryfall cache is stale, refreshing...");
+    // eprintln!("Scryfall cache is stale, refreshing...");
     } else if !refresh && cache_path.exists() {
-        eprintln!("No cache metadata found, re-downloading...");
+        // eprintln!("No cache metadata found, re-downloading...");
     }
 
     download_and_cache()
@@ -232,7 +230,7 @@ fn load_from_cache(path: &PathBuf) -> Result<HashMap<String, ScryfallCardEntry>,
         }
     }
 
-    eprintln!("Loaded {} cards from cache", cards.len());
+    // eprintln!("Loaded {} cards from cache", cards.len());
     Ok(cards)
 }
 
@@ -240,7 +238,7 @@ fn download_and_cache() -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn Er
     let agent = Agent::new_with_defaults();
 
     // Step 1: Get bulk data metadata
-    eprintln!("Fetching Scryfall bulk data metadata...");
+    // eprintln!("Fetching Scryfall bulk data metadata...");
     let body = agent
         .get(BULK_DATA_URL)
         .header("Accept", "application/json")
@@ -256,11 +254,11 @@ fn download_and_cache() -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn Er
         .find(|e| e.entry_type == "oracle_cards")
         .ok_or("Oracle Cards entry not found in bulk data")?;
 
-    eprintln!("Oracle Cards: updated_at = {}", oracle.updated_at);
+    // eprintln!("Oracle Cards: updated_at = {}", oracle.updated_at);
 
     // Step 2: Download card data (always gzipped JSONL)
     let url = &oracle.jsonl_download_uri;
-    eprintln!("Downloading JSONL (gzipped) from: {url}");
+    // eprintln!("Downloading JSONL (gzipped) from: {url}");
 
     let mut response = agent.get(url).call()?;
     let reader = response
@@ -292,7 +290,7 @@ fn download_and_cache() -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn Er
         }
     }
 
-    eprintln!("Parsed {count} cards from Scryfall");
+    // eprintln!("Parsed {count} cards from Scryfall");
 
     // Step 4: Write cache as JSONL (always)
     let cache_path = cache_path();
@@ -313,7 +311,7 @@ fn download_and_cache() -> Result<HashMap<String, ScryfallCardEntry>, Box<dyn Er
     };
     write(&meta_path, to_string_pretty(&meta)?)?;
 
-    eprintln!("Cached to {}", cache_path.display());
+    // eprintln!("Cached to {}", cache_path.display());
     Ok(cards)
 }
 

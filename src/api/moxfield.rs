@@ -18,10 +18,15 @@ use crate::db::Db;
 use crate::share::{DeckCard, DeckDetail, DeckSource, DeckSummary};
 
 const PAGE_SIZE: u32 = 100;
-const MAX_RETRIES: u32 = 5;
+const MAX_RETRIES: u32 = 8;
 const BASE_RETRY_DELAY: Duration = Duration::from_secs(2);
 const SEARCH_DELAY: Duration = Duration::from_millis(1100);
 const FETCH_DELAY: Duration = Duration::from_millis(100);
+
+static CARD_NAME_CACHE: LazyLock<Mutex<HashMap<String, Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static CARD_ID_CACHE: LazyLock<Mutex<HashMap<String, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn moxfield_version() -> String {
     let epoch = SystemTime::now()
@@ -351,6 +356,8 @@ struct MoxBoardCard {
     set: String,
     #[serde(rename = "cn")]
     collector_number: String,
+    #[serde(default)]
+    rarity: String,
 }
 
 pub fn page_delay() {
@@ -533,13 +540,21 @@ impl MoxfieldAPI {
                     .and_then(|v| v.parse::<f64>().ok())
                     .map(Duration::from_secs_f64)
                     .unwrap_or(delay);
+                // Cloudflare 1015 / Moxfield 429 often needs a longer pause than
+                // the normal retry delay; keep the original short delays for
+                // transient errors but wait at least 10s on rate limiting.
+                let wait_for = if status == 429 {
+                    retry_after.max(Duration::from_secs(10))
+                } else {
+                    retry_after
+                };
                 if attempt + 1 < MAX_RETRIES {
                     if let Some(w) = wait {
-                        w(retry_after);
+                        w(wait_for);
                     } else {
-                        sleep(retry_after);
+                        sleep(wait_for);
                     }
-                    delay = delay.checked_mul(2).unwrap_or(Duration::from_secs(60));
+                    delay = (delay * 2).min(Duration::from_secs(60));
                     continue;
                 }
                 let text = resp.text().unwrap_or_default();
@@ -550,16 +565,23 @@ impl MoxfieldAPI {
         unreachable!()
     }
 
-    pub fn card_name_to_id(
+    fn card_cache_key(name: &str) -> String {
+        name.trim().to_lowercase()
+    }
+
+    /// Search Moxfield's card search API by name. Results keep the API's
+    /// relevance order and populate the card-id cache for all returned names.
+    pub fn search_card_names(
         name: &str,
         wait: Option<&dyn Fn(Duration)>,
-    ) -> Result<Option<String>, Box<dyn Error>> {
-        static CARD_ID_CACHE: LazyLock<Mutex<HashMap<String, String>>> =
-            LazyLock::new(|| Mutex::new(HashMap::new()));
-
+    ) -> Result<Vec<String>, Box<dyn Error>> {
         let name = name.trim();
-        if let Some(id) = CARD_ID_CACHE.lock().unwrap().get(name) {
-            return Ok(Some(id.clone()));
+        if name.is_empty() {
+            return Ok(Vec::new());
+        }
+        let key = Self::card_cache_key(name);
+        if let Some(names) = CARD_NAME_CACHE.lock().unwrap().get(&key) {
+            return Ok(names.clone());
         }
 
         let resp = Self::send_with_retry(
@@ -584,10 +606,10 @@ impl MoxfieldAPI {
             Err(_) => {
                 if let Ok(err) = from_str::<MoxApiError>(&body) {
                     if err.code == "not_found" {
-                        return Ok(None);
+                        return Ok(Vec::new());
                     }
                 }
-                eprintln!("[card_name_to_id] failed to parse response for '{name}':\n{body}");
+                eprintln!("[card search] failed to parse response for '{name}':\n{body}");
                 return Err(format!(
                     "Moxfield API error parsing card search for '{name}': {body:.200}"
                 )
@@ -595,21 +617,38 @@ impl MoxfieldAPI {
             }
         };
         if search.has_more.is_none() {
-            eprintln!("[card_name_to_id] response missing `hasMore` for '{name}':\n{body}");
+            eprintln!("[card search] response missing `hasMore` for '{name}':\n{body}");
         }
-        let lower = name.to_lowercase();
-        let id = search
+
+        let mut id_cache = CARD_ID_CACHE.lock().unwrap();
+        let names: Vec<String> = search
             .data
             .into_iter()
-            .find(|entry| entry.name.to_lowercase() == lower)
-            .map(|entry| entry.id);
-        if let Some(ref id) = id {
-            CARD_ID_CACHE
-                .lock()
-                .unwrap()
-                .insert(name.to_owned(), id.clone());
+            .map(|entry| {
+                id_cache.insert(Self::card_cache_key(&entry.name), entry.id);
+                entry.name
+            })
+            .collect();
+        drop(id_cache);
+        CARD_NAME_CACHE.lock().unwrap().insert(key, names.clone());
+        Ok(names)
+    }
+
+    pub fn card_name_to_id(
+        name: &str,
+        wait: Option<&dyn Fn(Duration)>,
+    ) -> Result<Option<String>, Box<dyn Error>> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Ok(None);
         }
-        Ok(id)
+        let key = Self::card_cache_key(name);
+        if let Some(id) = CARD_ID_CACHE.lock().unwrap().get(&key) {
+            return Ok(Some(id.clone()));
+        }
+        // Populate the id cache via the provider's card-search API.
+        let _ = Self::search_card_names(name, wait)?;
+        Ok(CARD_ID_CACHE.lock().unwrap().get(&key).cloned())
     }
 
     pub fn find_decks(
@@ -828,6 +867,7 @@ impl MoxfieldAPI {
                 set: entry.card.set.to_uppercase(),
                 cn: clean_collector_number(&entry.card.collector_number),
                 quantity: entry.quantity,
+                rarity: entry.card.rarity.clone(),
             });
         }
         for (_key, entry) in &raw.boards.companions.cards {
@@ -836,6 +876,7 @@ impl MoxfieldAPI {
                 set: entry.card.set.to_uppercase(),
                 cn: clean_collector_number(&entry.card.collector_number),
                 quantity: entry.quantity,
+                rarity: entry.card.rarity.clone(),
             });
         }
         for (_key, entry) in &raw.boards.mainboard.cards {
@@ -844,6 +885,7 @@ impl MoxfieldAPI {
                 set: entry.card.set.to_uppercase(),
                 cn: clean_collector_number(&entry.card.collector_number),
                 quantity: entry.quantity,
+                rarity: entry.card.rarity.clone(),
             });
         }
 

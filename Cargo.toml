@@ -2,19 +2,17 @@
 name = "mtga-tools"
 version = "0.1.0"
 edition = "2024"
-default-run = "search"
+default-run = "mtga-tools"
 
 [dependencies]
 strum = { version = "0.28", features = ["derive"] }
 serde = { version = "1.0", features = ["std", "serde_derive"] }
 clap = { version = "4", features = ["derive"] }
-tokio = { version = "1", features = ["full"] }
 
 rusqlite = { version = "0.37", features = ["bundled"] }
 
 ureq = "3.3.0"
 serde_json = "1.0"
-indicatif = "0.18.6"
 rayon = "1"
 unicode-normalization = "0.1.25"
 flate2 = "1"
@@ -22,4 +20,8 @@ urlencoding = "2"
 directories = "6.0.0"
 
 impersonate-rs = { git = "https://github.com/rutexd/impersonate-rs", rev = "29108a9bf68362e8bc095fc7b9d545af4ac2ddaf" }
-rand = "0.10.2"
+ratatui = "0.28"
+crossterm = "0.28"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

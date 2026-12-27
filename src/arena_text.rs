@@ -90,14 +90,19 @@ pub fn parse(input: &str) -> Result<ArenaDeck, ParseError> {
     let mut deck = ArenaDeck::new();
     let mut in_sideboard = false;
 
-    for (line_no, raw_line) in input.lines().enumerate() {
+    for (line_no, raw_line) in input.replace('\r', "\n").lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() {
             continue;
         }
 
+        // Comments
+        if line.starts_with("//") || line.starts_with('#') {
+            continue;
+        }
+
         // Section markers
-        if line.eq_ignore_ascii_case("Sideboard") {
+        if line.eq_ignore_ascii_case("Sideboard") || line.eq_ignore_ascii_case("Maybeboard") {
             in_sideboard = true;
             continue;
         }
@@ -160,14 +165,15 @@ impl Error for LineError {}
 fn parse_line(line: &str) -> Result<DeckEntry, LineError> {
     let mut chars = line.chars().peekable();
 
-    // Parse count (digits)
+    // Parse count (digits), default to 1 for bare names
     let count_str: String = chars.by_ref().take_while(|c| c.is_ascii_digit()).collect();
-    if count_str.is_empty() {
-        return Err(LineError::MissingCount);
-    }
-    let count: u32 = count_str
-        .parse()
-        .map_err(|_| LineError::InvalidCount(count_str))?;
+    let count: u32 = if count_str.is_empty() {
+        1
+    } else {
+        count_str
+            .parse()
+            .map_err(|_| LineError::InvalidCount(count_str.clone()))?
+    };
 
     // Skip optional 'x' after count
     if chars.peek() == Some(&'x') || chars.peek() == Some(&'X') {
@@ -185,8 +191,21 @@ fn parse_line(line: &str) -> Result<DeckEntry, LineError> {
         return Err(LineError::MissingName);
     }
 
+    // Strip common foil/etched markers
+    let rest = rest
+        .replace("*FOIL*", "")
+        .replace("[FOIL]", "")
+        .replace("*F*", "")
+        .replace("*ETCHED*", "")
+        .replace("[ETCHED]", "")
+        .trim()
+        .to_string();
+    if rest.is_empty() {
+        return Err(LineError::MissingName);
+    }
+
     // Try to extract (SET) collector_number from the end
-    let (name, set, collector_number) = extract_set_info(rest);
+    let (name, set, collector_number) = extract_set_info(&rest);
 
     Ok(DeckEntry {
         count,
@@ -346,6 +365,101 @@ fn format_entry(entry: &DeckEntry) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_user_standard_arena_export() {
+        let input = r#"Deck
+4 Llanowar Elves (FDN) 227
+4 Birds of Paradise (BLC) 81
+4 Growth Spiral (RNA) 178
+2 Kinnan, Bonder Prodigy (IKO) 192
+2 Topiary Stomper (SNC) 160
+4 Doppelgang (MKM) 198
+4 Verdant Rejuvenation (HBG) 69
+2 Doubling Season (FDN) 216
+1 Parallel Lives (J21) 103
+2 Cyclonic Rift (RTR) 35
+2 Spark Double (WAR) 68
+2 Nyxbloom Ancient (THB) 190
+1 Koma, Cosmos Serpent (KHM) 221
+2 Heroic Intervention (M21) 188
+2 Breeding Pool (RNA) 246
+2 Breeding Pool (EOE) 251
+1 Botanical Sanctum (KLR) 281
+4 Hedge Maze (MKM) 262
+12 Forest (FIN) 306
+12 Island (THB) 251
+2 Dreamroot Cascade (VOW) 262
+4 Behold the Multiverse (KHM) 46
+4 Cultivate (STA) 51
+2 Gaea's Blessing (DAR) 161
+1 The Walls of Ba Sing Se (TLA) 261
+1 Summon: Bahamut (FIN) 1
+1 Gate to Manorborn (HBG) 78
+4 Solve the Equation (STX) 54
+1 Step Between Worlds (OTJ) 70
+1 Quandrix, the Proof (SOS) 218
+1 Jadzi, Oracle of Arcavios (STX) 151
+1 Finale of Devastation (WAR) 160
+1 The Tarrasque (AFR) 207
+1 Kogla, the Titan Ape (IKO) 162
+1 Kellan, Inquisitive Prodigy (MKM) 212
+2 Ornate Imitations (Y25) 23
+"#;
+        let deck = parse(input).unwrap();
+        assert_eq!(deck.main.len(), 36);
+        assert_eq!(deck.sideboard.len(), 0);
+        assert_eq!(deck.main[0].name, "Llanowar Elves");
+        assert_eq!(deck.main[3].name, "Kinnan, Bonder Prodigy");
+        assert_eq!(deck.main[14].name, "Breeding Pool");
+        assert_eq!(deck.main[14].set.as_deref(), Some("RNA"));
+        assert_eq!(deck.main[15].set.as_deref(), Some("EOE"));
+    }
+
+    #[test]
+    fn parse_standard_arena_export_with_sections() {
+        let input = r#"Commander
+1 Kinnan, Bonder Prodigy (IKO) 192
+Companion
+1 Gyruda, Doom of Depths (IKO) 221
+Deck
+4 Llanowar Elves (FDN) 227
+Sideboard
+2 Cyclonic Rift (RTR) 35
+Maybeboard
+1 Sol Ring (C21) 263
+"#;
+        let deck = parse(input).unwrap();
+        assert_eq!(deck.main.len(), 3);
+        assert_eq!(deck.sideboard.len(), 2);
+        assert_eq!(deck.main[0].name, "Kinnan, Bonder Prodigy");
+        assert_eq!(deck.sideboard[0].name, "Cyclonic Rift");
+    }
+
+    #[test]
+    fn parse_standard_arena_export() {
+        let input = r#"Deck
+4 Llanowar Elves (FDN) 227
+2 Breeding Pool (RNA) 246
+Sideboard
+1 Cyclonic Rift (RTR) 35
+"#;
+        let deck = parse(input).unwrap();
+        assert_eq!(deck.main.len(), 2);
+        assert_eq!(deck.main[0].name, "Llanowar Elves");
+        assert_eq!(deck.main[0].set.as_deref(), Some("FDN"));
+        assert_eq!(deck.main[0].collector_number.as_deref(), Some("227"));
+        assert_eq!(deck.sideboard.len(), 1);
+        assert_eq!(deck.sideboard[0].name, "Cyclonic Rift");
+    }
+
+    #[test]
+    fn parse_standard_arena_export_with_crlf() {
+        let input = "Deck\r\n4 Llanowar Elves (FDN) 227\r\n4 Birds of Paradise (BLC) 81\r\nSideboard\r\n1 Cyclonic Rift (RTR) 35\r\n";
+        let deck = parse(input).unwrap();
+        assert_eq!(deck.main.len(), 2);
+        assert_eq!(deck.sideboard.len(), 1);
+    }
 
     #[test]
     fn parse_simple() {

@@ -164,22 +164,28 @@ impl Db {
     }
 
     pub fn replace_cards(&self, provider_id: &str, cards: &[CardEntry]) -> Result<(), Error> {
-        let mut merged: HashMap<(&str, &str), (&str, u32)> = HashMap::new();
+        let mut merged: HashMap<(&str, &str), (&str, u32, &str)> = HashMap::new();
         for c in cards {
             let key = (c.set.as_str(), c.cn.as_str());
-            let entry = merged.entry(key).or_insert((&c.name, 0));
+            let entry = merged.entry(key).or_insert((&c.name, 0, ""));
             entry.1 += c.count;
+            if entry.2.is_empty() && !c.rarity.is_empty() {
+                entry.2 = &c.rarity;
+            }
         }
 
-        let mut upsert = self
-            .conn
-            .prepare("INSERT OR IGNORE INTO cards (name, \"set\", cn) VALUES (?1, ?2, ?3)")?;
+        let mut upsert = self.conn.prepare(
+            "INSERT INTO cards (name, \"set\", cn, rarity) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(\"set\", cn) DO UPDATE SET rarity =
+                CASE WHEN cards.rarity = '' AND excluded.rarity != ''
+                     THEN excluded.rarity ELSE cards.rarity END",
+        )?;
         let mut get_id = self
             .conn
             .prepare("SELECT id FROM cards WHERE \"set\" = ?1 AND cn = ?2")?;
         let mut card_ids: HashMap<(&str, &str), i64> = HashMap::new();
-        for ((set, cn), (name, _)) in &merged {
-            upsert.execute(params![name, set, cn])?;
+        for ((set, cn), (name, _, rarity)) in &merged {
+            upsert.execute(params![name, set, cn, rarity])?;
             let id: i64 = get_id.query_row(params![set, cn], |r| r.get(0))?;
             card_ids.insert((set, cn), id);
         }
@@ -192,12 +198,12 @@ impl Db {
         let mut insert = self
             .conn
             .prepare("INSERT INTO deck_cards (deck_id, card_id, count) VALUES (?1, ?2, ?3)")?;
-        for ((set, cn), (_, count)) in &merged {
+        for ((set, cn), (_, count, _)) in &merged {
             insert.execute(params![provider_id, card_ids[&(*set, *cn)], *count as i32])?;
         }
 
         // Keep denormalized total_cards in sync.
-        let total: i64 = merged.values().map(|(_, c)| *c as i64).sum();
+        let total: i64 = merged.values().map(|(_, c, _)| *c as i64).sum();
         self.conn.execute(
             "UPDATE decks SET total_cards = ?1 WHERE provider_id = ?2",
             params![total, provider_id],
@@ -231,12 +237,37 @@ impl Db {
         rows.collect()
     }
 
-    pub fn deck_cards(&self, provider_id: &str) -> Result<Vec<CardEntry>, Error> {
+    pub fn get_deck(&self, provider_id: &str) -> Result<Option<DeckInfo>, Error> {
         let mut stmt = self.conn.prepare(
-            "SELECT c.name, c.\"set\", c.cn, dc.count FROM deck_cards dc
-             JOIN cards c ON c.id = dc.card_id
-             WHERE dc.deck_id = ?1",
+            "SELECT provider_id, name, format, source, total_cards FROM decks WHERE provider_id = ?1",
         )?;
+        let mut rows = stmt.query_map(params![provider_id], |row| {
+            Ok(DeckInfo {
+                provider_id: row.get(0)?,
+                name: row.get(1)?,
+                format: row.get(2)?,
+                source: row.get(3)?,
+                total_cards: row.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u32),
+            })
+        })?;
+        match rows.next() {
+            Some(row) => Ok(Some(row?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn deck_cards(&self, provider_id: &str) -> Result<Vec<CardEntry>, Error> {
+        let rarity_expr = if self.cards_have_rarity()? {
+            "c.rarity"
+        } else {
+            "''"
+        };
+        let sql = format!(
+            "SELECT c.name, c.\"set\", c.cn, dc.count, {rarity_expr} FROM deck_cards dc
+             JOIN cards c ON c.id = dc.card_id
+             WHERE dc.deck_id = ?1"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
 
         let rows = stmt.query_map(params![provider_id], |row| {
             Ok(CardEntry::new(
@@ -244,10 +275,22 @@ impl Db {
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
                 row.get::<_, i32>(3)?.max(0) as u32,
-            ))
+            )
+            .with_rarity(row.get::<_, String>(4)?))
         })?;
 
         rows.collect()
+    }
+
+    fn cards_have_rarity(&self) -> Result<bool, Error> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(cards)")?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for name in names {
+            if name? == "rarity" {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub fn all_deck_cards(&self) -> Result<Vec<(String, Vec<CardEntry>)>, Error> {
@@ -322,12 +365,29 @@ impl Db {
         Ok(result)
     }
 
+    /// Return distinct card names stored in the database.
+    pub fn card_names(&self) -> Result<Vec<String>, Error> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT name FROM cards ORDER BY name")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect()
+    }
+
+    pub fn distinct_formats(&self) -> Result<Vec<String>, Error> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT format FROM decks ORDER BY format")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        rows.collect()
+    }
+
     pub fn load_normalized_names(&self) -> Result<HashMap<String, String>, Error> {
         let mut stmt = self.conn.prepare("SELECT DISTINCT name FROM cards")?;
         let names: Vec<String> = stmt
             .query_map([], |row| row.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
- 
+
         let cache: HashMap<String, String> = names
             .into_iter()
             .map(|name| {
@@ -335,7 +395,7 @@ impl Db {
                 (name, norm)
             })
             .collect();
- 
+
         Ok(cache)
     }
 
@@ -658,6 +718,30 @@ mod tests {
             search_columns(conn, "search_queries"),
             vec!["fingerprint", "total_pages", "expires_at"]
         );
+    }
+
+    #[test]
+    fn replace_cards_roundtrips_rarity() {
+        let path = tmp_path("rarity");
+        let db = Db::open(&path).unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO decks (provider_id, name, format, created_at, updated_at, source)
+                 VALUES ('d1','Deck A','Standard','2024-01-01','2024-01-02','Moxfield')",
+                [],
+            )
+            .unwrap();
+
+        let cards = vec![CardEntry::new("Sol Ring", "CMD", "1", 1).with_rarity("rare")];
+        db.replace_cards("d1", &cards).unwrap();
+        let got = db.deck_cards("d1").unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].rarity, "rare");
+
+        // Existing non-empty rarity is preserved when a later save lacks it.
+        let without_rarity = vec![CardEntry::new("Sol Ring", "CMD", "1", 1)];
+        db.replace_cards("d1", &without_rarity).unwrap();
+        assert_eq!(db.deck_cards("d1").unwrap()[0].rarity, "rare");
     }
 
     #[test]

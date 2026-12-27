@@ -5,6 +5,7 @@ use serde_json::{Value, from_str};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
 use ureq::Agent;
+use urlencoding::encode;
 
 use crate::card::clean_collector_number;
 use crate::share::{DeckCard, DeckDetail, DeckSource, DeckSummary};
@@ -334,6 +335,17 @@ impl Display for ArchDeck {
 }
 
 #[derive(Debug, Deserialize)]
+struct ArchCardAutoResponse {
+    #[serde(default)]
+    results: Vec<ArchCardAutoEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ArchCardAutoEntry {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ArchDeckListResponse {
     pub count: i64,
     pub next: Option<String>,
@@ -507,6 +519,8 @@ pub struct ArchCard {
     pub options: Vec<String>,
     #[serde(rename = "scryfallImageHash", default)]
     pub scryfall_image_hash: Option<String>,
+    #[serde(default)]
+    pub rarity: String,
     #[serde(rename = "oracleCard")]
     pub oracle_card: ArchOracleCard,
 }
@@ -683,6 +697,30 @@ impl Default for DeckQuery {
 pub struct ArchidektAPI;
 
 impl ArchidektAPI {
+    /// Search Archidekt's own card-name autocomplete endpoint.
+    pub fn search_card_names(query: &str) -> Result<Vec<String>, Box<dyn Error>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = format!(
+            "https://archidekt.com/api/cards/auto/?string={}",
+            encode(query)
+        );
+        let body = Agent::new_with_defaults()
+            .get(&url)
+            .header("Accept", "application/json")
+            .call()?
+            .body_mut()
+            .read_to_string()?;
+        let response: ArchCardAutoResponse = from_str(&body)?;
+        Ok(response
+            .results
+            .into_iter()
+            .map(|entry| entry.name)
+            .collect())
+    }
+
     pub fn find_decks(query: &DeckQuery) -> Result<Vec<DeckSummary>, Box<dyn Error>> {
         let agent = Agent::new_with_defaults();
         let mut url = BASE_URL.to_owned();
@@ -757,6 +795,7 @@ impl ArchidektAPI {
                 set: c.card.edition.code.to_uppercase(),
                 cn: clean_collector_number(&c.card.collector_number),
                 quantity: c.quantity.max(0) as u32,
+                rarity: c.card.rarity.clone(),
             })
             .collect();
 
