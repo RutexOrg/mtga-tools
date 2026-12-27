@@ -19,9 +19,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Borders, Cell, Clear, Gauge, Paragraph, Row, Table, Wrap,
-};
+use ratatui::widgets::{Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, Wrap};
 
 use crate::api::archidekt::ArchidektAPI;
 use crate::api::moxfield::MoxfieldAPI;
@@ -57,6 +55,147 @@ const RARITY_COMMON: Color = Color::Rgb(190, 198, 212);
 const RARITY_UNCOMMON: Color = Color::Rgb(145, 210, 205);
 const RARITY_RARE: Color = Color::Rgb(250, 200, 105);
 const RARITY_MYTHIC: Color = Color::Rgb(255, 135, 95);
+
+// Semantic tokens built on the palette above. New UI code uses these names so
+// focus, surface and muted treatments stay consistent across screens.
+const FOCUS: Color = ACCENT;
+const BORDER: Color = PANEL_BORDER;
+const MUTED: Color = DIM;
+const SURFACE: Color = CHIP_BG;
+
+const HEADER_H: u16 = 1;
+const FOOTER_H: u16 = 2;
+const WIDE_DETAIL_MIN: u16 = 112;
+const FORM_VALUE_MAX: usize = 18;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tier {
+    Compact,
+    Normal,
+    Wide,
+}
+
+impl Tier {
+    fn for_area(width: u16, height: u16) -> Self {
+        if width >= WIDE_DETAIL_MIN && height >= 28 {
+            Self::Wide
+        } else if width >= 76 && height >= 22 {
+            Self::Normal
+        } else {
+            Self::Compact
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Action {
+    key: &'static str,
+    desc: &'static str,
+    primary: bool,
+}
+
+impl Action {
+    const fn primary(key: &'static str, desc: &'static str) -> Self {
+        Self {
+            key,
+            desc,
+            primary: true,
+        }
+    }
+
+    const fn secondary(key: &'static str, desc: &'static str) -> Self {
+        Self {
+            key,
+            desc,
+            primary: false,
+        }
+    }
+}
+
+// Compact flow layout for filter forms: fields hug their content and wrap onto
+// the next row only when the current one is full. The layout is cached after
+// drawing so arrow-key navigation follows the visual positions exactly.
+#[derive(Default, Clone)]
+struct FormLayout {
+    rows: Vec<Vec<usize>>,
+    x: Vec<usize>,
+}
+
+impl FormLayout {
+    fn layout(fields: &[FormField], width: usize) -> Self {
+        let gap = 1usize;
+        let mut rows: Vec<Vec<usize>> = Vec::new();
+        let mut row: Vec<usize> = Vec::new();
+        let mut xs = vec![0usize; fields.len()];
+        let mut cursor = 0usize;
+        for (idx, field) in fields.iter().enumerate() {
+            let tok_w = field.token_width();
+            if !row.is_empty() && cursor + gap + tok_w > width {
+                rows.push(std::mem::take(&mut row));
+                cursor = 0;
+            }
+            if !row.is_empty() {
+                cursor += gap;
+            }
+            xs[idx] = cursor;
+            row.push(idx);
+            cursor += tok_w;
+        }
+        if !row.is_empty() {
+            rows.push(row);
+        }
+        Self { rows, x: xs }
+    }
+
+    fn locate(&self, idx: usize) -> Option<(usize, usize)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .find_map(|(ri, row)| row.iter().position(|&i| i == idx).map(|ci| (ri, ci)))
+    }
+
+    fn left(&self, cur: usize, _count: usize) -> Option<usize> {
+        if self.rows.is_empty() {
+            return cur.checked_sub(1);
+        }
+        let (ri, ci) = self.locate(cur)?;
+        let row = &self.rows[ri];
+        ci.checked_sub(1).map(|i| row[i])
+    }
+
+    fn right(&self, cur: usize, count: usize) -> Option<usize> {
+        if self.rows.is_empty() {
+            return (cur + 1 < count).then_some(cur + 1);
+        }
+        let (ri, ci) = self.locate(cur)?;
+        let row = &self.rows[ri];
+        (ci + 1 < row.len()).then(|| row[ci + 1])
+    }
+
+    fn vertical(&self, cur: usize, delta: isize) -> Option<usize> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let (ri, _) = self.locate(cur)?;
+        let target = ri as isize + delta;
+        if target < 0 || target as usize >= self.rows.len() {
+            return None;
+        }
+        let cur_x = *self.x.get(cur)?;
+        self.rows[target as usize]
+            .iter()
+            .copied()
+            .min_by_key(|&idx| self.x.get(idx).copied().unwrap_or(0).abs_diff(cur_x))
+    }
+
+    fn up(&self, cur: usize, _count: usize) -> Option<usize> {
+        self.vertical(cur, -1)
+    }
+
+    fn down(&self, cur: usize, _count: usize) -> Option<usize> {
+        self.vertical(cur, 1)
+    }
+}
 
 // ── App event / UI state types ───────────────────────────────────────────────
 
@@ -97,7 +236,6 @@ enum AppEvent {
 }
 
 const MATCHES_FIELD_COUNT: usize = 10;
-const DECK_FIELD_COUNT: usize = 9;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Screen {
@@ -210,6 +348,7 @@ struct SearchState {
     limit: String,
     force: bool,
     field_focus: usize,
+    form_layout: FormLayout,
     focus_results: bool,
     running: bool,
     cancel: Option<Arc<AtomicBool>>,
@@ -248,6 +387,7 @@ impl SearchState {
             limit: "50".into(),
             force: false,
             field_focus: 0,
+            form_layout: FormLayout::default(),
             focus_results: false,
             running: false,
             cancel: None,
@@ -287,14 +427,25 @@ impl SearchState {
 
     fn set_source(&mut self, source: SearchSource) {
         self.source = source;
-        let allowed: HashSet<&str> = crate::search::format_options(source).into_iter().map(|(k, _)| k).collect();
+        let allowed: HashSet<&str> = crate::search::format_options(source)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
         self.formats.retain(|key| allowed.contains(key.as_str()));
     }
 }
 
-enum CardPickTarget {
-    SearchCard,
+#[derive(Clone)]
+enum ChoiceTarget {
+    SearchCard { query: String },
     RequiredCards { names: Vec<String>, index: usize },
+    ArenaFormat,
+}
+
+#[derive(Clone, Copy)]
+enum PickApply {
+    SearchFormats,
+    MatchFormats,
 }
 
 enum Modal {
@@ -304,32 +455,20 @@ enum Modal {
         value: String,
         kind: InputKind,
     },
-    CardPick {
-        query: String,
-        candidates: Vec<String>,
+    Choice {
+        title: String,
+        subtitle: String,
+        options: Vec<String>,
         selected: usize,
-        target: CardPickTarget,
-        note: String,
+        target: ChoiceTarget,
         error: bool,
     },
-    FormatPick {
-        options: Vec<(&'static str, &'static str)>,
-        selected: Vec<String>,
-        cursor: usize,
-    },
-    StringPick {
+    MultiPick {
         title: String,
-        options: Vec<String>,
+        options: Vec<(String, String)>,
         selected: Vec<String>,
         cursor: usize,
-    },
-    ArenaFormatPick {
-        options: Vec<ArenaFormat>,
-        cursor: usize,
-    },
-    Notice {
-        message: String,
-        deadline: Instant,
+        apply: PickApply,
     },
 }
 
@@ -345,9 +484,8 @@ struct App {
     quick_filter: String,
     format_filter: Vec<String>,
     matches_field_focus: usize,
+    matches_form_layout: FormLayout,
     matches_form_focused: bool,
-    deck_field_focus: usize,
-    deck_form_focused: bool,
     group: GroupFilter,
     sort: SortKey,
     sort_desc: bool,
@@ -429,9 +567,8 @@ impl App {
             quick_filter: String::new(),
             format_filter: Vec::new(),
             matches_field_focus: 0,
+            matches_form_layout: FormLayout::default(),
             matches_form_focused: true,
-            deck_field_focus: 0,
-            deck_form_focused: true,
             group: GroupFilter::All,
             sort: SortKey::Ratio,
             sort_desc: true,
@@ -979,7 +1116,12 @@ impl App {
             DaemonMsg::SearchDelta { generation, event } => {
                 if self.search_gen == 0 || generation >= self.search_gen {
                     self.search_gen = generation;
-                    self.search.running = matches!(event, SearchEvent::Progress { .. } | SearchEvent::Waiting { .. } | SearchEvent::Found { .. });
+                    self.search.running = matches!(
+                        event,
+                        SearchEvent::Progress { .. }
+                            | SearchEvent::Waiting { .. }
+                            | SearchEvent::Found { .. }
+                    );
                 }
                 if generation != self.search_gen {
                     return;
@@ -1224,12 +1366,14 @@ impl App {
                                     source.label()
                                 );
                                 self.status_error = false;
-                                self.modal = Some(Modal::CardPick {
-                                    query,
-                                    candidates,
+                                self.modal = Some(Modal::Choice {
+                                    title: "Card Selection".into(),
+                                    subtitle: format!(
+                                        "No exact match for \"{query}\" — choose a similar card or skip:"
+                                    ),
+                                    options: candidates,
                                     selected: 0,
-                                    target: CardPickTarget::SearchCard,
-                                    note: "Choose a similar card, or skip the card filter:".into(),
+                                    target: ChoiceTarget::SearchCard { query },
                                     error: false,
                                 });
                             }
@@ -1237,15 +1381,15 @@ impl App {
                                 self.status =
                                     format!("No cards found on {} for '{query}'.", source.label());
                                 self.status_error = false;
-                                self.modal = Some(Modal::CardPick {
-                                    query,
-                                    candidates: Vec::new(),
-                                    selected: 0,
-                                    target: CardPickTarget::SearchCard,
-                                    note: format!(
-                                        "{} returned no card suggestions.",
+                                self.modal = Some(Modal::Choice {
+                                    title: "Card Selection".into(),
+                                    subtitle: format!(
+                                        "No cards found on {} for \"{query}\" — skip the card filter.",
                                         source.label()
                                     ),
+                                    options: Vec::new(),
+                                    selected: 0,
+                                    target: ChoiceTarget::SearchCard { query },
                                     error: false,
                                 });
                             }
@@ -1254,12 +1398,12 @@ impl App {
                     Err(e) => {
                         self.status = format!("{} card lookup failed: {e}", source.label());
                         self.status_error = true;
-                        self.modal = Some(Modal::CardPick {
-                            query,
-                            candidates: Vec::new(),
+                        self.modal = Some(Modal::Choice {
+                            title: "Card Selection".into(),
+                            subtitle: format!("Card lookup failed for \"{query}\": {e}"),
+                            options: Vec::new(),
                             selected: 0,
-                            target: CardPickTarget::SearchCard,
-                            note: format!("Card lookup failed: {e}"),
+                            target: ChoiceTarget::SearchCard { query },
                             error: true,
                         });
                     }
@@ -1334,11 +1478,13 @@ impl App {
                             let options = self.db_formats.clone().unwrap_or_default();
                             if !options.is_empty() {
                                 let selected = self.format_filter.clone();
-                                self.modal = Some(Modal::StringPick {
+                                let options = options.into_iter().map(|f| (f.clone(), f)).collect();
+                                self.modal = Some(Modal::MultiPick {
                                     title: "Match Formats".into(),
                                     options,
                                     selected,
                                     cursor: 0,
+                                    apply: PickApply::MatchFormats,
                                 });
                             }
                         }
@@ -1635,7 +1781,12 @@ impl App {
             return;
         }
         if key.code == KeyCode::Char('q') && key.modifiers.is_empty() {
-            if self.quit_pending && self.quit_deadline.map(|d| Instant::now() < d).unwrap_or(false) {
+            if self.quit_pending
+                && self
+                    .quit_deadline
+                    .map(|d| Instant::now() < d)
+                    .unwrap_or(false)
+            {
                 self.should_quit = true;
                 return;
             }
@@ -1645,7 +1796,12 @@ impl App {
             self.status_error = false;
             return;
         }
-        if self.quit_pending && self.quit_deadline.map(|d| Instant::now() >= d).unwrap_or(true) {
+        if self.quit_pending
+            && self
+                .quit_deadline
+                .map(|d| Instant::now() >= d)
+                .unwrap_or(true)
+        {
             self.quit_pending = false;
             self.quit_deadline = None;
         }
@@ -1692,285 +1848,184 @@ impl App {
                 }
                 _ => self.modal = Some(Modal::Input { title, value, kind }),
             },
-            Modal::CardPick {
-                query,
-                candidates,
-                selected,
+            Modal::Choice {
+                title,
+                subtitle,
+                options,
+                mut selected,
                 target,
-                note,
                 error,
             } => {
-                let is_search = matches!(target, CardPickTarget::SearchCard);
+                let is_search = matches!(target, ChoiceTarget::SearchCard { .. });
+                let reopen = |this: &mut Self, selected: usize| {
+                    this.modal = Some(Modal::Choice {
+                        title: title.clone(),
+                        subtitle: subtitle.clone(),
+                        options: options.clone(),
+                        selected,
+                        target: target.clone(),
+                        error,
+                    });
+                };
                 match key.code {
                     KeyCode::Esc => match target {
-                        CardPickTarget::SearchCard => self.open_input(
+                        ChoiceTarget::SearchCard { query } => self.open_input(
                             InputKind::SearchCard,
                             "Card name (empty = any):",
                             query,
                         ),
-                        CardPickTarget::RequiredCards { names, .. } => self.open_input(
+                        ChoiceTarget::RequiredCards { names, .. } => self.open_input(
                             InputKind::Cards,
                             "Required cards, comma-separated (rescan):",
                             names.join(", "),
                         ),
+                        ChoiceTarget::ArenaFormat => {}
                     },
                     KeyCode::Char('s') if is_search => self.skip_search_card(),
-                    KeyCode::Enter => {
-                        if is_search && selected >= candidates.len() {
-                            self.skip_search_card();
-                        } else {
-                            match target {
-                                CardPickTarget::SearchCard => {
-                                    if let Some(choice) = candidates.get(selected).cloned() {
-                                        self.search.card_name = choice.clone();
-                                        self.search.card_lookup_pending = false;
-                                        self.search.pending_card_query.clear();
-                                        self.status = format!(
-                                            "Card selected on {}: {choice}",
-                                            self.search.source.label()
-                                        );
-                                        self.status_error = false;
-                                    } else {
-                                        self.open_input(
-                                            InputKind::SearchCard,
-                                            "Card name (empty = any):",
-                                            query,
-                                        );
-                                    }
-                                }
-                                CardPickTarget::RequiredCards { mut names, index } => {
-                                    if let Some(choice) = candidates.get(selected).cloned() {
-                                        names[index] = choice.clone();
-                                        self.status = format!("Card selected: {choice}");
-                                        self.status_error = false;
-                                        self.validate_required_cards(names, index + 1);
-                                    } else {
-                                        self.open_input(
-                                            InputKind::Cards,
-                                            "Required cards, comma-separated (rescan):",
-                                            names.join(", "),
-                                        );
-                                    }
+                    KeyCode::Enter => match target {
+                        ChoiceTarget::SearchCard { query } => {
+                            if is_search && selected >= options.len() {
+                                self.skip_search_card();
+                            } else if let Some(choice) = options.get(selected).cloned() {
+                                self.search.card_name = choice.clone();
+                                self.search.card_lookup_pending = false;
+                                self.search.pending_card_query.clear();
+                                self.status = format!(
+                                    "Card selected on {}: {choice}",
+                                    self.search.source.label()
+                                );
+                                self.status_error = false;
+                            } else {
+                                self.open_input(
+                                    InputKind::SearchCard,
+                                    "Card name (empty = any):",
+                                    query,
+                                );
+                            }
+                        }
+                        ChoiceTarget::RequiredCards { mut names, index } => {
+                            if let Some(choice) = options.get(selected).cloned() {
+                                names[index] = choice.clone();
+                                self.status = format!("Card selected: {choice}");
+                                self.status_error = false;
+                                self.validate_required_cards(names, index + 1);
+                            } else {
+                                self.open_input(
+                                    InputKind::Cards,
+                                    "Required cards, comma-separated (rescan):",
+                                    names.join(", "),
+                                );
+                            }
+                        }
+                        ChoiceTarget::ArenaFormat => {
+                            if let Some(fmt_name) = options.get(selected) {
+                                if let Some(fmt) = ArenaFormat::all()
+                                    .iter()
+                                    .find(|f| f.to_string() == *fmt_name)
+                                    .copied()
+                                {
+                                    self.arena_format = fmt;
+                                    self.detail_arena = None;
+                                    self.detail_arena_cards.clear();
+                                    self.detail_arena_error = None;
+                                    self.status = format!("Arena format: {fmt}");
+                                    self.status_error = false;
+                                    self.save_app_state();
                                 }
                             }
                         }
-                    }
+                    },
                     KeyCode::Up | KeyCode::Char('k') => {
-                        self.modal = Some(Modal::CardPick {
-                            query,
-                            candidates,
-                            selected: selected.saturating_sub(1),
-                            target,
-                            note,
-                            error,
-                        });
+                        selected = selected.saturating_sub(1);
+                        reopen(self, selected);
                     }
                     KeyCode::Down | KeyCode::Char('j') => {
                         let max = if is_search {
-                            candidates.len()
+                            options.len()
                         } else {
-                            candidates.len().saturating_sub(1)
+                            options.len().saturating_sub(1)
                         };
-                        self.modal = Some(Modal::CardPick {
-                            query,
-                            candidates,
-                            selected: (selected + 1).min(max),
-                            target,
-                            note,
-                            error,
-                        });
+                        selected = (selected + 1).min(max);
+                        reopen(self, selected);
                     }
-                    _ => {
-                        self.modal = Some(Modal::CardPick {
-                            query,
-                            candidates,
-                            selected,
-                            target,
-                            note,
-                            error,
-                        });
-                    }
+                    _ => reopen(self, selected),
                 }
             }
-            Modal::Notice { .. } => {}
-            Modal::ArenaFormatPick {
-                options,
-                mut cursor,
-            } => match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Enter => {
-                    if let Some(fmt) = options.get(cursor).copied() {
-                        self.arena_format = fmt;
-                        self.detail_arena = None;
-                        self.detail_arena_cards.clear();
-                        self.detail_arena_error = None;
-                        self.status = format!("Arena format: {}", fmt);
-                        self.status_error = false;
-                        self.save_app_state();
-                    }
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    cursor = cursor.saturating_sub(1);
-                    self.modal = Some(Modal::ArenaFormatPick { options, cursor });
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    cursor = (cursor + 1).min(options.len().saturating_sub(1));
-                    self.modal = Some(Modal::ArenaFormatPick { options, cursor });
-                }
-                _ => {
-                    self.modal = Some(Modal::ArenaFormatPick { options, cursor });
-                }
-            },
-            Modal::StringPick {
+            Modal::MultiPick {
                 title,
                 options,
                 mut selected,
                 mut cursor,
-            } => match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Enter => {
-                    self.format_filter = selected.clone();
-                    self.status = if selected.is_empty() {
-                        "Format filter cleared.".into()
-                    } else {
-                        format!("Formats: {}", selected.join(", "))
-                    };
-                    self.status_error = false;
-                    self.rebuild_view();
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    cursor = cursor.saturating_sub(1);
-                    self.modal = Some(Modal::StringPick {
-                        title,
-                        options,
+                apply,
+            } => {
+                let reopen = |this: &mut Self, selected: Vec<String>, cursor: usize| {
+                    this.modal = Some(Modal::MultiPick {
+                        title: title.clone(),
+                        options: options.clone(),
                         selected,
                         cursor,
+                        apply,
                     });
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    cursor = (cursor + 1).min(options.len().saturating_sub(1));
-                    self.modal = Some(Modal::StringPick {
-                        title,
-                        options,
-                        selected,
-                        cursor,
-                    });
-                }
-                KeyCode::Char(' ') => {
-                    if let Some(key) = options.get(cursor).cloned() {
-                        if selected.iter().any(|s| s == &key) {
-                            selected.retain(|s| s != &key);
-                        } else {
-                            selected.push(key);
+                };
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Enter => {
+                        let chosen: Vec<String> = options
+                            .iter()
+                            .filter(|(key, _)| selected.iter().any(|s| s == key))
+                            .map(|(key, _)| key.clone())
+                            .collect();
+                        match apply {
+                            PickApply::SearchFormats => {
+                                self.search.formats = chosen;
+                                self.status = format!("Formats: {}", self.search.formats_display());
+                                self.status_error = false;
+                            }
+                            PickApply::MatchFormats => {
+                                self.format_filter = chosen;
+                                self.status = if self.format_filter.is_empty() {
+                                    "Format filter cleared.".into()
+                                } else {
+                                    format!("Formats: {}", self.format_filter.join(", "))
+                                };
+                                self.status_error = false;
+                                self.rebuild_view();
+                            }
                         }
                     }
-                    self.modal = Some(Modal::StringPick {
-                        title,
-                        options,
-                        selected,
-                        cursor,
-                    });
-                }
-                KeyCode::Char('a') => {
-                    selected = options.clone();
-                    self.modal = Some(Modal::StringPick {
-                        title,
-                        options,
-                        selected,
-                        cursor,
-                    });
-                }
-                KeyCode::Char('c') => {
-                    selected.clear();
-                    self.modal = Some(Modal::StringPick {
-                        title,
-                        options,
-                        selected,
-                        cursor,
-                    });
-                }
-                _ => {
-                    self.modal = Some(Modal::StringPick {
-                        title,
-                        options,
-                        selected,
-                        cursor,
-                    });
-                }
-            },
-            Modal::FormatPick {
-                options,
-                mut selected,
-                mut cursor,
-            } => match key.code {
-                KeyCode::Esc => {}
-                KeyCode::Enter => {
-                    self.search.formats = options
-                        .iter()
-                        .filter(|(key, _)| selected.iter().any(|s| s == key))
-                        .map(|(key, _)| (*key).to_string())
-                        .collect();
-                    self.status = format!("Formats: {}", self.search.formats_display());
-                    self.status_error = false;
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    cursor = cursor.saturating_sub(1);
-                    self.modal = Some(Modal::FormatPick {
-                        options,
-                        selected,
-                        cursor,
-                    });
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    cursor = (cursor + 1).min(options.len().saturating_sub(1));
-                    self.modal = Some(Modal::FormatPick {
-                        options,
-                        selected,
-                        cursor,
-                    });
-                }
-                KeyCode::Char(' ') => {
-                    if let Some((key, _)) = options.get(cursor) {
-                        if let Some(pos) = selected.iter().position(|s| s == key) {
-                            selected.remove(pos);
-                        } else {
-                            selected.push((*key).to_string());
-                        }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        cursor = cursor.saturating_sub(1);
+                        reopen(self, selected, cursor);
                     }
-                    self.modal = Some(Modal::FormatPick {
-                        options,
-                        selected,
-                        cursor,
-                    });
-                }
-                KeyCode::Char('a') => {
-                    if selected.len() == options.len() {
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        cursor = (cursor + 1).min(options.len().saturating_sub(1));
+                        reopen(self, selected, cursor);
+                    }
+                    KeyCode::Char(' ') => {
+                        if let Some((key, _)) = options.get(cursor) {
+                            if let Some(pos) = selected.iter().position(|s| s == key) {
+                                selected.remove(pos);
+                            } else {
+                                selected.push(key.clone());
+                            }
+                        }
+                        reopen(self, selected, cursor);
+                    }
+                    KeyCode::Char('a') => {
+                        if selected.len() == options.len() {
+                            selected.clear();
+                        } else {
+                            selected = options.iter().map(|(key, _)| key.clone()).collect();
+                        }
+                        reopen(self, selected, cursor);
+                    }
+                    KeyCode::Char('c') => {
                         selected.clear();
-                    } else {
-                        selected = options.iter().map(|(key, _)| (*key).to_string()).collect();
+                        reopen(self, selected, cursor);
                     }
-                    self.modal = Some(Modal::FormatPick {
-                        options,
-                        selected,
-                        cursor,
-                    });
+                    _ => reopen(self, selected, cursor),
                 }
-                KeyCode::Char('c') => {
-                    selected.clear();
-                    self.modal = Some(Modal::FormatPick {
-                        options,
-                        selected,
-                        cursor,
-                    });
-                }
-                _ => {
-                    self.modal = Some(Modal::FormatPick {
-                        options,
-                        selected,
-                        cursor,
-                    });
-                }
-            },
+            }
         }
     }
 
@@ -2070,12 +2125,12 @@ impl App {
                     names[i] = canonical;
                 }
                 CardNameCheck::Similar(candidates) => {
-                    self.modal = Some(Modal::CardPick {
-                        query,
-                        candidates,
+                    self.modal = Some(Modal::Choice {
+                        title: "Card Selection".into(),
+                        subtitle: format!("No exact match for \"{query}\":"),
+                        options: candidates,
                         selected: 0,
-                        target: CardPickTarget::RequiredCards { names, index: i },
-                        note: String::new(),
+                        target: ChoiceTarget::RequiredCards { names, index: i },
                         error: false,
                     });
                     return;
@@ -2110,10 +2165,16 @@ impl App {
             .first()
             .and_then(|first| options.iter().position(|(key, _)| key == first))
             .unwrap_or(0);
-        self.modal = Some(Modal::FormatPick {
+        let options = options
+            .into_iter()
+            .map(|(key, label)| (key.to_string(), label.to_string()))
+            .collect();
+        self.modal = Some(Modal::MultiPick {
+            title: "Formats".into(),
             options,
             selected,
             cursor,
+            apply: PickApply::SearchFormats,
         });
     }
 
@@ -2229,16 +2290,32 @@ impl App {
                 self.open_input(InputKind::Min, "Minimum owned % (rescan):", val);
             }
             1 => {
-                let val = self.params.min_size.map(|v| v.to_string()).unwrap_or_default();
-                self.open_input(InputKind::MinSize, "Minimum deck size (rescan, empty = any):", val);
+                let val = self
+                    .params
+                    .min_size
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                self.open_input(
+                    InputKind::MinSize,
+                    "Minimum deck size (rescan, empty = any):",
+                    val,
+                );
             }
             2 => {
                 let val = self.params.name.clone().unwrap_or_default();
-                self.open_input(InputKind::Name, "Deck name filter (rescan, empty = any):", val);
+                self.open_input(
+                    InputKind::Name,
+                    "Deck name filter (rescan, empty = any):",
+                    val,
+                );
             }
             3 => {
                 let val = self.params.cards.join(", ");
-                self.open_input(InputKind::Cards, "Required cards, comma-separated (rescan):", val);
+                self.open_input(
+                    InputKind::Cards,
+                    "Required cards, comma-separated (rescan):",
+                    val,
+                );
             }
             4 => {
                 self.params.skip_arena = !self.params.skip_arena;
@@ -2253,7 +2330,11 @@ impl App {
                 self.params.allow_errors = !self.params.allow_errors;
                 self.status = format!(
                     "Arena error decks: {}",
-                    if self.params.allow_errors { "shown" } else { "hidden" }
+                    if self.params.allow_errors {
+                        "shown"
+                    } else {
+                        "hidden"
+                    }
                 );
                 self.status_error = false;
                 self.rebuild_view();
@@ -2268,7 +2349,11 @@ impl App {
             }
             8 => {
                 let val = self.quick_filter.clone();
-                self.open_input(InputKind::QuickFilter, "Quick filter (name / id / format):", val);
+                self.open_input(
+                    InputKind::QuickFilter,
+                    "Quick filter (name / id / format):",
+                    val,
+                );
             }
             9 => {
                 if let Some(options) = self.db_formats.clone() {
@@ -2278,11 +2363,13 @@ impl App {
                         return;
                     }
                     let selected = self.format_filter.clone();
-                    self.modal = Some(Modal::StringPick {
+                    let options = options.into_iter().map(|f| (f.clone(), f)).collect();
+                    self.modal = Some(Modal::MultiPick {
                         title: "Match Formats".into(),
                         options,
                         selected,
                         cursor: 0,
+                        apply: PickApply::MatchFormats,
                     });
                 } else {
                     self.status = "Loading formats...".into();
@@ -2294,16 +2381,41 @@ impl App {
     }
 
     fn handle_matches_key(&mut self, key: KeyEvent) {
-        if key.code == KeyCode::Up || key.code == KeyCode::Char('k') {
-            if self.matches_form_focused {
-                self.matches_field_focus = self.matches_field_focus.saturating_sub(1);
-                return;
-            }
-        }
-        if key.code == KeyCode::Down || key.code == KeyCode::Char('j') {
-            if self.matches_form_focused {
-                self.matches_field_focus = (self.matches_field_focus + 1).min(MATCHES_FIELD_COUNT - 1);
-                return;
+        if self.matches_form_focused {
+            let cur = self.matches_field_focus;
+            let layout = &self.matches_form_layout;
+            let next = match key.code {
+                KeyCode::Up | KeyCode::Char('k') => layout.up(cur, MATCHES_FIELD_COUNT),
+                KeyCode::Down | KeyCode::Char('j') => layout.down(cur, MATCHES_FIELD_COUNT),
+                KeyCode::Left | KeyCode::Char('h') => layout.left(cur, MATCHES_FIELD_COUNT),
+                KeyCode::Right | KeyCode::Char('l') => layout.right(cur, MATCHES_FIELD_COUNT),
+                _ => {
+                    if key.code == KeyCode::Tab {
+                        self.matches_form_focused = false;
+                        return;
+                    }
+                    if key.code == KeyCode::Enter {
+                        self.edit_matches_field(cur);
+                        return;
+                    }
+                    None
+                }
+            };
+            match key.code {
+                KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Char('k')
+                | KeyCode::Char('j')
+                | KeyCode::Char('h')
+                | KeyCode::Char('l') => {
+                    if let Some(next) = next {
+                        self.matches_field_focus = next;
+                    }
+                    return;
+                }
+                _ => {}
             }
         }
         if key.code == KeyCode::Tab {
@@ -2367,11 +2479,13 @@ impl App {
                         return;
                     }
                     let selected = self.format_filter.clone();
-                    self.modal = Some(Modal::StringPick {
+                    let options = options.into_iter().map(|f| (f.clone(), f)).collect();
+                    self.modal = Some(Modal::MultiPick {
                         title: "Match Formats".into(),
                         options,
                         selected,
                         cursor: 0,
+                        apply: PickApply::MatchFormats,
                     });
                 } else if !self.db_formats_loading {
                     self.db_formats_loading = true;
@@ -2468,6 +2582,49 @@ impl App {
         }
     }
 
+    fn toggle_collection_auto_source(&mut self) {
+        if self.search.auto_running {
+            self.status = "Stop the current Collection search before changing input.".into();
+            self.status_error = true;
+            return;
+        }
+        match self.search.auto_source {
+            AutoSource::Collection => match read_clipboard_text() {
+                Ok(text) => match parse_clipboard_deck(&text, self.detail_db.as_ref()) {
+                    Ok(cards) => {
+                        self.search.auto_source = AutoSource::Clipboard;
+                        self.search.auto_cards = cards;
+                        self.search.auto_completed.clear();
+                        self.search.auto_index = 0;
+                        self.search.auto_parse_error = None;
+                        self.status = format!(
+                            "Collection input: clipboard ({} cards).",
+                            self.search.auto_cards.len()
+                        );
+                        self.status_error = false;
+                    }
+                    Err(e) => {
+                        self.search.auto_parse_error = Some(e.clone());
+                        self.status = e;
+                        self.status_error = true;
+                    }
+                },
+                Err(e) => {
+                    self.status = e;
+                    self.status_error = true;
+                }
+            },
+            AutoSource::Clipboard => {
+                self.search.auto_source = AutoSource::Collection;
+                self.search.auto_completed.clear();
+                self.search.auto_index = 0;
+                self.refresh_auto_search_cards();
+                self.status = "Collection input: collection.".into();
+                self.status_error = false;
+            }
+        }
+    }
+
     fn handle_collection_search_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('q') => {}
@@ -2483,89 +2640,57 @@ impl App {
                     self.screen = Screen::Deck;
                 }
             }
-            KeyCode::Tab | KeyCode::BackTab => {}
-            KeyCode::Esc | KeyCode::Backspace => {
-                self.cancel_card_lookup();
-                self.screen = Screen::Matches;
+            KeyCode::Tab => {
+                self.search.focus_results = !self.search.focus_results;
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::BackTab => self.search.focus_results = false,
+            KeyCode::Esc | KeyCode::Backspace => {
+                if self.search.focus_results && !self.search.results.is_empty() {
+                    self.search.focus_results = false;
+                } else {
+                    self.cancel_card_lookup();
+                    self.screen = Screen::Matches;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') if self.search.focus_results => {
                 self.search.selected = self.search.selected.saturating_sub(1);
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down | KeyCode::Char('j') if self.search.focus_results => {
                 let max = self.search.results.len().saturating_sub(1);
                 self.search.selected = (self.search.selected + 1).min(max);
             }
             KeyCode::PageUp => {
-                self.search.selected = self.search.selected.saturating_sub(10);
-            }
-            KeyCode::PageDown => {
-                let max = self.search.results.len().saturating_sub(1);
-                self.search.selected = (self.search.selected + 10).min(max);
-            }
-            KeyCode::Home => self.search.selected = 0,
-            KeyCode::End => {
-                self.search.selected = self.search.results.len().saturating_sub(1);
-            }
-            KeyCode::Enter => self.open_search_result(),
-            KeyCode::Char('a') => self.toggle_search_mode(),
-            KeyCode::Char('c') => {
-                match self.search.auto_source {
-                    AutoSource::Collection => {
-                        // Read clipboard directly and validate; no input box.
-                        match read_clipboard_text() {
-                            Ok(text) => match parse_clipboard_deck(&text, self.detail_db.as_ref()) {
-                                Ok(cards) => {
-                                    self.search.auto_source = AutoSource::Clipboard;
-                                    self.search.auto_cards = cards;
-                                    self.search.auto_completed.clear();
-                                    self.search.auto_index = 0;
-                                    self.search.auto_running = false;
-                                    self.search.auto_parse_error = None;
-                                    self.modal = Some(Modal::Notice {
-                                        message: format!(
-                                            "Deck parsed: {} cards.",
-                                            self.search.auto_cards.len()
-                                        ),
-                                        deadline: Instant::now() + Duration::from_secs(2),
-                                    });
-                                    self.status = format!(
-                                        "Auto source: clipboard ({} cards).",
-                                        self.search.auto_cards.len()
-                                    );
-                                    self.status_error = false;
-                                }
-                                Err(e) => {
-                                    self.search.auto_parse_error = Some(e.clone());
-                                    self.status = e;
-                                    self.status_error = true;
-                                    self.modal = Some(Modal::Notice {
-                                        message: self.status.clone(),
-                                        deadline: Instant::now() + Duration::from_secs(2),
-                                    });
-                                }
-                            },
-                            Err(e) => {
-                                self.status = e;
-                                self.status_error = true;
-                                self.modal = Some(Modal::Notice {
-                                    message: self.status.clone(),
-                                    deadline: Instant::now() + Duration::from_secs(2),
-                                });
-                            }
-                        }
-                    }
-                    AutoSource::Clipboard => {
-                        self.search.auto_source = AutoSource::Collection;
-                        self.search.auto_completed.clear();
-                        self.search.auto_index = 0;
-                        self.search.auto_running = false;
-                        self.refresh_auto_search_cards();
-                        self.status = "Auto source: collection.".into();
-                        self.status_error = false;
-                    }
+                if self.search.focus_results {
+                    self.search.selected = self.search.selected.saturating_sub(10);
                 }
             }
+            KeyCode::PageDown => {
+                if self.search.focus_results {
+                    let max = self.search.results.len().saturating_sub(1);
+                    self.search.selected = (self.search.selected + 10).min(max);
+                }
+            }
+            KeyCode::Home => {
+                if self.search.focus_results {
+                    self.search.selected = 0;
+                }
+            }
+            KeyCode::End => {
+                if self.search.focus_results {
+                    self.search.selected = self.search.results.len().saturating_sub(1);
+                }
+            }
+            KeyCode::Enter => {
+                if self.search.focus_results {
+                    self.open_search_result();
+                } else {
+                    self.toggle_collection_auto_source();
+                }
+            }
+            KeyCode::Char('a') => self.toggle_search_mode(),
+            KeyCode::Char('c') => self.toggle_collection_auto_source(),
             KeyCode::Char('f') => self.open_format_picker(),
+            KeyCode::Char('F') => self.toggle_search_force(),
             KeyCode::Char('s') => self.start_search(),
             KeyCode::Char('x') => self.cancel_search(),
             KeyCode::Char('R') => {
@@ -2582,92 +2707,19 @@ impl App {
         }
     }
 
-    fn run_deck_action(&mut self, focus: usize) {
-        match focus {
-            0 => self.open_deck_card_url(),
-            1 => self.load_deck_wildcards(),
-            2 => self.load_deck_arena(),
-            3 => {
-                let options = ArenaFormat::all().to_vec();
-                let cursor = options
-                    .iter()
-                    .position(|f| *f == self.arena_format)
-                    .unwrap_or(0);
-                self.modal = Some(Modal::ArenaFormatPick { options, cursor });
-            }
-            4 => {
-                if let Some(detail) = self.detail.as_ref() {
-                    if let Some(card) = detail.cards.get(self.detail_selected) {
-                        let card_name = card.name.clone();
-                        self.params.cards = vec![card_name.clone()];
-                        self.params.name = None;
-                        self.quick_filter.clear();
-                        self.screen = Screen::Matches;
-                        self.start_scan();
-                        self.status = format!("Scanning decks containing {card_name}...");
-                        self.status_error = false;
-                    } else {
-                        self.status = "No card selected".into();
-                        self.status_error = false;
-                    }
-                }
-            }
-            5 => {
-                if let Some(detail) = self.detail.as_ref() {
-                    if let Some(card) = detail.cards.get(self.detail_selected) {
-                        let card_name = card.name.clone();
-                        self.search.card_name = card_name.clone();
-                        self.search.mode = SearchMode::Manual;
-                        self.screen = Screen::Search;
-                        self.start_search();
-                        self.status = format!("Searching decks containing {card_name}...");
-                        self.status_error = false;
-                    } else {
-                        self.status = "No card selected".into();
-                        self.status_error = false;
-                    }
-                }
-            }
-            6 => self.export_detail(),
-            7 => self.open_current_url(),
-            8 => self.copy_current_url(),
-            _ => {}
-        }
-    }
-
     fn handle_deck_key(&mut self, key: KeyEvent) {
         let max_len = self
             .detail
             .as_ref()
             .map(|d| d.cards.len().saturating_sub(1))
             .unwrap_or(0);
-        if key.code == KeyCode::Up || key.code == KeyCode::Char('k') {
-            if self.deck_form_focused {
-                self.deck_field_focus = self.deck_field_focus.saturating_sub(1);
-                return;
-            }
-        }
-        if key.code == KeyCode::Down || key.code == KeyCode::Char('j') {
-            if self.deck_form_focused {
-                self.deck_field_focus = (self.deck_field_focus + 1).min(DECK_FIELD_COUNT - 1);
-                return;
-            }
-        }
-        if key.code == KeyCode::Tab {
-            self.deck_form_focused = !self.deck_form_focused;
-            return;
-        }
-        if key.code == KeyCode::Enter && self.deck_form_focused {
-            self.run_deck_action(self.deck_field_focus);
-            return;
-        }
         match key.code {
             KeyCode::Char('q') => {}
             KeyCode::Char('?') => self.modal = Some(Modal::Help),
             KeyCode::Char('1') => self.screen = Screen::Matches,
             KeyCode::Char('2') => self.screen = Screen::Search,
             KeyCode::Char('3') => self.screen = Screen::Deck,
-            KeyCode::Tab => self.screen = Screen::Matches,
+            KeyCode::Tab => {}
             KeyCode::Esc | KeyCode::Backspace => self.screen = self.deck_back_screen,
             KeyCode::Up | KeyCode::Char('k') => {
                 self.detail_selected = self.detail_selected.saturating_sub(1);
@@ -2694,7 +2746,14 @@ impl App {
                     .iter()
                     .position(|f| *f == self.arena_format)
                     .unwrap_or(0);
-                self.modal = Some(Modal::ArenaFormatPick { options, cursor });
+                self.modal = Some(Modal::Choice {
+                    title: "Arena Format".into(),
+                    subtitle: "Compare deck against format:".into(),
+                    options: options.iter().map(|f| f.to_string()).collect(),
+                    selected: cursor,
+                    target: ChoiceTarget::ArenaFormat,
+                    error: false,
+                });
             }
             KeyCode::Char('m') => {
                 if let Some(detail) = self.detail.as_ref() {
@@ -2791,10 +2850,11 @@ impl App {
                 }
                 self.search.mode = SearchMode::Collection;
                 self.search.auto_running = false;
+                self.search.focus_results = false;
                 self.search.set_source(SearchSource::Moxfield);
                 self.search.limit = "100000".into();
                 self.status = format!(
-                    "Auto search mode: {} collection cards, Moxfield, limit 100000.",
+                    "Collection mode: {} cards, Moxfield, limit 100000.",
                     self.search.auto_cards.len()
                 );
                 self.status_error = false;
@@ -2812,7 +2872,7 @@ impl App {
             SearchMode::Random => {
                 self.search.mode = SearchMode::Manual;
                 self.search.focus_results = false;
-                self.status = "Manual search mode.".into();
+                self.status = "Manual mode.".into();
                 self.status_error = false;
             }
         }
@@ -2840,7 +2900,7 @@ impl App {
             return;
         }
         if self.search.auto_cards.is_empty() {
-            self.status = "No cards available for auto search.".into();
+            self.status = "No cards available for Collection search.".into();
             self.status_error = true;
             return;
         }
@@ -3017,7 +3077,10 @@ impl App {
             thread::spawn(move || run_search_job(params, cancel, generation, jtx));
             thread::spawn(move || {
                 while let Ok((g, ev)) = jrx.recv() {
-                    let _ = tx.send(AppEvent::Search { generation: g, event: ev });
+                    let _ = tx.send(AppEvent::Search {
+                        generation: g,
+                        event: ev,
+                    });
                 }
             });
         }
@@ -3091,10 +3154,20 @@ impl App {
         }
     }
 
+    fn toggle_search_force(&mut self) {
+        self.search.force = !self.search.force;
+        self.status = format!(
+            "Force refetch: {}",
+            if self.search.force { "yes" } else { "no" }
+        );
+        self.status_error = false;
+    }
+
     fn edit_search_field(&mut self, focus: usize) {
         match focus {
             0 => self.toggle_search_source(),
-            1 => {
+            1 => self.open_format_picker(),
+            2 => {
                 let value = if self.search.card_lookup_pending {
                     self.search.pending_card_query.clone()
                 } else {
@@ -3102,23 +3175,15 @@ impl App {
                 };
                 self.open_input(InputKind::SearchCard, "Card name (empty = any):", value);
             }
-            2 => {
+            3 => {
                 let value = self.search.deck_name.clone();
                 self.open_input(InputKind::SearchDeck, "Deck name (empty = any):", value);
             }
-            3 => self.open_format_picker(),
             4 => {
                 let value = self.search.limit.clone();
                 self.open_input(InputKind::SearchLimit, "Limit (number of decks):", value);
             }
-            5 => {
-                self.search.force = !self.search.force;
-                self.status = format!(
-                    "Force refetch: {}",
-                    if self.search.force { "yes" } else { "no" }
-                );
-                self.status_error = false;
-            }
+            5 => self.toggle_search_force(),
             _ => {}
         }
     }
@@ -3193,10 +3258,13 @@ impl App {
             KeyCode::Enter => {
                 if self.search.focus_results {
                     self.open_search_result();
+                } else {
+                    self.start_search();
                 }
             }
             KeyCode::Char('a') => self.toggle_search_mode(),
             KeyCode::Char('f') => self.open_format_picker(),
+            KeyCode::Char('F') => self.toggle_search_force(),
             KeyCode::Char('s') => self.start_search(),
             KeyCode::Char('x') => self.cancel_search(),
             KeyCode::Char('o') => self.open_current_url(),
@@ -3229,10 +3297,7 @@ impl App {
                 self.search.focus_results = false;
             }
             KeyCode::Esc => {
-                if self.search.mode == SearchMode::Collection {
-                    self.cancel_card_lookup();
-                    self.screen = Screen::Matches;
-                } else if self.search.focus_results && !self.search.results.is_empty() {
+                if self.search.focus_results && !self.search.results.is_empty() {
                     self.search.focus_results = false;
                 } else {
                     self.cancel_card_lookup();
@@ -3243,7 +3308,10 @@ impl App {
                 if self.search.focus_results {
                     self.search.selected = self.search.selected.saturating_sub(1);
                 } else {
-                    self.search.field_focus = self.search.field_focus.saturating_sub(1);
+                    let cur = self.search.field_focus;
+                    if let Some(next) = self.search.form_layout.up(cur, SearchState::FIELD_COUNT) {
+                        self.search.field_focus = next;
+                    }
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
@@ -3251,8 +3319,29 @@ impl App {
                     let max = self.search.results.len().saturating_sub(1);
                     self.search.selected = (self.search.selected + 1).min(max);
                 } else {
-                    self.search.field_focus =
-                        (self.search.field_focus + 1).min(SearchState::FIELD_COUNT - 1);
+                    let cur = self.search.field_focus;
+                    if let Some(next) = self.search.form_layout.down(cur, SearchState::FIELD_COUNT)
+                    {
+                        self.search.field_focus = next;
+                    }
+                }
+            }
+            KeyCode::Left | KeyCode::Char('h') => {
+                if !self.search.focus_results {
+                    let cur = self.search.field_focus;
+                    if let Some(next) = self.search.form_layout.left(cur, SearchState::FIELD_COUNT)
+                    {
+                        self.search.field_focus = next;
+                    }
+                }
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                if !self.search.focus_results {
+                    let cur = self.search.field_focus;
+                    if let Some(next) = self.search.form_layout.right(cur, SearchState::FIELD_COUNT)
+                    {
+                        self.search.field_focus = next;
+                    }
                 }
             }
             KeyCode::PageUp => {
@@ -3277,7 +3366,7 @@ impl App {
                 }
             }
             KeyCode::Enter => {
-                if self.search.focus_results || self.search.mode == SearchMode::Collection {
+                if self.search.focus_results {
                     self.open_search_result();
                 } else {
                     let focus = self.search.field_focus;
@@ -3292,8 +3381,37 @@ impl App {
                     self.edit_search_field(focus);
                 }
             }
+            KeyCode::Char('S') => {
+                self.search.focus_results = false;
+                self.search.field_focus = 0;
+                self.edit_search_field(0);
+            }
+            KeyCode::Char('c') => {
+                self.search.focus_results = false;
+                self.search.field_focus = 2;
+                self.edit_search_field(2);
+            }
+            KeyCode::Char('d') => {
+                self.search.focus_results = false;
+                self.search.field_focus = 3;
+                self.edit_search_field(3);
+            }
+            KeyCode::Char('L') => {
+                self.search.focus_results = false;
+                self.search.field_focus = 4;
+                self.edit_search_field(4);
+            }
+            KeyCode::Char('F') => {
+                self.search.focus_results = false;
+                self.search.field_focus = 5;
+                self.edit_search_field(5);
+            }
             KeyCode::Char('a') => self.toggle_search_mode(),
-            KeyCode::Char('f') => self.open_format_picker(),
+            KeyCode::Char('f') => {
+                self.search.focus_results = false;
+                self.search.field_focus = 1;
+                self.open_format_picker();
+            }
             KeyCode::Char('s') => self.start_search(),
             KeyCode::Char('x') => self.cancel_search(),
             KeyCode::Char('R') => {
@@ -3366,12 +3484,6 @@ impl App {
                 redraw = true;
             }
 
-            if let Some(Modal::Notice { deadline, .. }) = &self.modal {
-                if Instant::now() >= *deadline {
-                    self.modal = None;
-                    redraw = true;
-                }
-            }
             if redraw {
                 terminal.draw(|f| self.draw(f))?;
                 redraw = false;
@@ -3406,9 +3518,9 @@ impl App {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
-                Constraint::Length(3),
+                Constraint::Length(HEADER_H),
                 Constraint::Min(1),
-                Constraint::Length(3),
+                Constraint::Length(FOOTER_H),
             ])
             .split(area);
 
@@ -3423,134 +3535,40 @@ impl App {
     }
 
     fn draw_header(&self, f: &mut Frame, area: Rect) {
-        let mode_bg = if self.daemon.is_some() {
-            OK_BG
+        let daemon_chip = if self.daemon.is_some() {
+            chip(format!(" {} ", self.daemon_label.to_uppercase()), OK, OK_BG)
         } else {
-            WARN_BG
-        };
-        let mode_fg = if self.daemon.is_some() { OK } else { WARN };
-        let scan_badge = if self.scanning {
             chip(
-                format!(" SCANNING {}% ", self.percent()),
-                Color::Black,
+                format!(" {} ", self.daemon_label.to_uppercase()),
                 WARN,
+                WARN_BG,
             )
-        } else {
-            chip(" READY ", Color::Black, OK)
         };
-
+        let db_chip = if self.detail_db.is_some() && self.db_error.is_none() {
+            chip(" DB ", OK, OK_BG)
+        } else {
+            chip(" DB ", ERR, ERR_BG)
+        };
+        let col_chip = match &self.collection {
+            Some(c) => chip(format!(" COL {} ", c.total_cards), OK, OK_BG),
+            None => chip(" COL — ", ERR, ERR_BG),
+        };
         let title_line = Line::from(vec![
             chip(" MTGA TOOLS ", Color::Black, ACCENT2),
-            Span::raw("  "),
+            Span::raw(" "),
             tab_chip("[1] Matches", self.screen == Screen::Matches),
             Span::raw(" "),
             tab_chip("[2] Search", self.screen == Screen::Search),
             Span::raw(" "),
             tab_chip("[3] Deck", self.screen == Screen::Deck),
-            Span::raw("  "),
-            chip(
-                format!(" {} ", self.daemon_label.to_uppercase()),
-                mode_fg,
-                mode_bg,
-            ),
             Span::raw(" "),
-            scan_badge,
+            daemon_chip,
+            Span::raw(" "),
+            db_chip,
+            Span::raw(" "),
+            col_chip,
         ]);
-
-        let mut param_spans: Vec<Span<'static>> = Vec::new();
-        let mut push_kv = |label: &'static str, value: String, color: Color| {
-            param_spans.push(chip(format!(" {label} "), DIM, CHIP_BG));
-            param_spans.push(chip(format!(" {value} "), color, BADGE_BG));
-            param_spans.push(Span::raw(" "));
-        };
-        push_kv("min", format!("{:.0}%", self.params.min * 100.0), TEXT);
-        push_kv(
-            "size>=",
-            self.params
-                .min_size
-                .map(|v| v.to_string())
-                .unwrap_or_else(|| "-".into()),
-            if self.params.min_size.is_some() {
-                TEXT
-            } else {
-                DIM
-            },
-        );
-        push_kv(
-            "name",
-            self.params.name.clone().unwrap_or_else(|| "-".into()),
-            if self.params.name.is_some() {
-                TEXT
-            } else {
-                DIM
-            },
-        );
-        push_kv(
-            "cards",
-            if self.params.cards.is_empty() {
-                "-".to_string()
-            } else {
-                self.params.cards.join("+")
-            },
-            if self.params.cards.is_empty() {
-                DIM
-            } else {
-                TEXT
-            },
-        );
-        push_kv(
-            "arena",
-            if self.params.skip_arena { "off" } else { "on" }.into(),
-            if self.params.skip_arena { ERR } else { OK },
-        );
-        push_kv(
-            "errors",
-            if self.params.allow_errors {
-                "shown"
-            } else {
-                "hidden"
-            }
-            .into(),
-            if self.params.allow_errors { WARN } else { DIM },
-        );
-        push_kv(
-            "quick",
-            if self.quick_filter.is_empty() {
-                "-".to_string()
-            } else {
-                self.quick_filter.clone()
-            },
-            if self.quick_filter.is_empty() {
-                DIM
-            } else {
-                TEXT
-            },
-        );
-        let params_line = Line::from(param_spans);
-
-        let col_info = match &self.collection {
-            Some(c) => format!("{} entries · {} cards", c.unique_entries, c.total_cards),
-            None => "NOT LOADED".to_string(),
-        };
-        let info_line = Line::from(vec![
-            chip(" DB ", DIM, CHIP_BG),
-            Span::raw(" "),
-            Span::styled(self.db_path.clone(), text_style()),
-            Span::raw("  "),
-            chip(" COLLECTION ", DIM, CHIP_BG),
-            Span::raw(" "),
-            Span::styled(self.collection_path.clone(), text_style()),
-            Span::raw("  "),
-            Span::styled(
-                col_info,
-                Style::default()
-                    .fg(if self.collection.is_some() { OK } else { ERR })
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]);
-
-        let p = Paragraph::new(vec![title_line, params_line, info_line]);
-        f.render_widget(p, area);
+        f.render_widget(Paragraph::new(title_line), area);
     }
 
     fn percent(&self) -> u64 {
@@ -3561,122 +3579,311 @@ impl App {
         }
     }
 
-    fn draw_progress(&self, f: &mut Frame, area: Rect) {
-        if area.width < 24 || area.height < 4 {
-            return;
+    fn screen_actions(&self) -> Vec<Action> {
+        match self.screen {
+            Screen::Matches => {
+                let mut actions = Vec::new();
+                if self.matches_form_focused {
+                    actions.push(Action::primary("←→↑↓", "fields"));
+                    actions.push(Action::primary("Enter", "edit"));
+                    actions.push(Action::primary("Tab", "results"));
+                } else {
+                    actions.push(Action::primary("↑↓", "select"));
+                    actions.push(Action::primary("Enter", "open deck"));
+                    actions.push(Action::primary("Tab", "filters"));
+                }
+                actions.push(Action::secondary("/", "quick filter (Esc clears)"));
+                actions.push(Action::secondary("f", "format filter"));
+                actions.push(Action::secondary("m z n c", "min% / size / name / cards"));
+                actions.push(Action::secondary("a / e", "Arena check / show errors"));
+                actions.push(Action::secondary("s / S / g", "sort / reverse / group"));
+                actions.push(Action::primary("r", "scan"));
+                if self.scanning {
+                    actions.push(Action::primary("x", "cancel scan"));
+                } else {
+                    actions.push(Action::secondary("x", "cancel scan"));
+                }
+                actions.push(Action::secondary("o / y", "open / copy URL"));
+                actions
+            }
+            Screen::Deck => vec![
+                Action::primary("↑↓", "cards"),
+                Action::primary("Enter", "card info"),
+                Action::primary("m", "scan card"),
+                Action::primary("s", "search card"),
+                Action::secondary("PgUp/PgDn", "page cards (Home/End)"),
+                Action::secondary("w / a / f", "wildcards / Arena check / format"),
+                Action::secondary("e", "export decklist"),
+                Action::secondary("o / y", "open / copy URL"),
+                Action::secondary("Esc", "back"),
+            ],
+            Screen::Search => self.search_actions(),
         }
-        let ratio = if self.total == 0 {
-            0.0
+    }
+
+    fn search_actions(&self) -> Vec<Action> {
+        let running = self.search.running || self.search.auto_running;
+        let results_focused = self.search.focus_results;
+        let mut actions = Vec::new();
+
+        if results_focused {
+            actions.push(Action::primary("↑↓", "select"));
         } else {
-            (self.processed as f64 / self.total as f64).clamp(0.0, 1.0)
-        };
-        let color = if self.phase == "Arena" {
-            ACCENT2
+            match self.search.mode {
+                SearchMode::Manual => {
+                    actions.push(Action::primary("←→↑↓", "fields"));
+                }
+                SearchMode::Collection | SearchMode::Random => {}
+            }
+        }
+
+        match (self.search.mode, results_focused) {
+            (_, true) => actions.push(Action::primary("Enter", "open deck")),
+            (SearchMode::Manual, false) => actions.push(Action::primary("Enter", "edit")),
+            (SearchMode::Collection, false) => actions.push(Action::primary("Enter", "input")),
+            (SearchMode::Random, false) => actions.push(Action::primary("Enter", "start")),
+        }
+
+        actions.push(Action::primary(
+            "Tab",
+            if results_focused {
+                "filters"
+            } else {
+                "results"
+            },
+        ));
+
+        match self.search.mode {
+            SearchMode::Manual => {
+                actions.push(Action::secondary("Space / S / F", "toggle Source / Force"));
+                actions.push(Action::secondary("c / d / L", "card / deck / limit"));
+            }
+            SearchMode::Collection => {
+                if !results_focused {
+                    actions.push(Action::secondary("c", "input source"));
+                    actions.push(Action::primary("R", "reset"));
+                }
+                actions.push(Action::secondary("F", "force refetch"));
+            }
+            SearchMode::Random => {
+                actions.push(Action::secondary("F", "force refetch"));
+            }
+        }
+
+        let show_mode_primary = !results_focused
+            && matches!(
+                self.search.mode,
+                SearchMode::Collection | SearchMode::Random
+            );
+        if show_mode_primary {
+            actions.push(Action::primary("a", "mode"));
         } else {
-            ACCENT
-        };
-        let phase = if self.phase.is_empty() {
-            "Preparing"
+            actions.push(Action::secondary("a", "mode"));
+        }
+        actions.push(Action::secondary("f", "formats"));
+
+        if !running {
+            let start_desc = match self.search.mode {
+                SearchMode::Manual => "search",
+                SearchMode::Collection => "search",
+                SearchMode::Random => "start batch",
+            };
+            actions.push(Action::primary("s", start_desc));
+            actions.push(Action::secondary("x", "cancel"));
         } else {
-            &self.phase
-        };
-        let title = Line::from(vec![
-            title_span("Scanning decks"),
-            chip(format!(" {phase} "), WARN, CHIP_BG),
-            Span::raw(" "),
-            chip(
-                format!(" {}/{} ", self.processed, self.total),
+            actions.push(Action::secondary("s", "search"));
+            actions.push(Action::primary("x", "cancel"));
+        }
+        actions.push(Action::secondary("o / y", "open / copy URL"));
+        actions
+    }
+
+    fn footer_items(&self) -> Vec<(&'static str, &'static str)> {
+        if let Some(modal) = &self.modal {
+            return match modal {
+                Modal::Help => vec![("Esc", "close"), ("Enter", "close"), ("?", "close")],
+                Modal::Input { .. } => {
+                    vec![("Enter", "apply"), ("Esc", "cancel"), ("Ctrl+U", "clear")]
+                }
+                Modal::Choice { target, .. } => {
+                    let mut items = vec![("↑↓", "move"), ("Enter", "select"), ("Esc", "cancel")];
+                    if matches!(target, ChoiceTarget::SearchCard { .. }) {
+                        items.insert(1, ("s", "skip"));
+                    }
+                    items
+                }
+                Modal::MultiPick { .. } => vec![
+                    ("↑↓", "move"),
+                    ("Space", "toggle"),
+                    ("Enter", "apply"),
+                    ("a", "all"),
+                    ("c", "clear"),
+                    ("Esc", "cancel"),
+                ],
+            };
+        }
+        let mut items: Vec<(&'static str, &'static str)> = self
+            .screen_actions()
+            .into_iter()
+            .filter(|action| action.primary)
+            .map(|action| (action.key, action.desc))
+            .collect();
+        items.push(("?", "help"));
+        items.push(("q q", "quit"));
+        items
+    }
+
+    fn global_state(&self) -> (&'static str, Color) {
+        let lower = self.status.to_lowercase();
+        if self.status_error {
+            ("ERROR", ERR)
+        } else if self.scanning || self.search.running || self.search.auto_running {
+            ("RUNNING", WARN)
+        } else if lower.contains("cancelled") || lower.contains("canceled") {
+            ("CANCELLED", WARN)
+        } else if self.status.starts_with("Scan finished")
+            || self.status.starts_with("Search finished")
+            || self.status.starts_with("Random batch finished")
+            || self.status.starts_with("Collection search finished")
+            || self
+                .status
+                .starts_with("Collection search already completed")
+        {
+            ("DONE", OK)
+        } else {
+            ("READY", OK)
+        }
+    }
+
+    fn context_note(&self) -> Option<&'static str> {
+        match self.screen {
+            Screen::Search => match self.search.mode {
+                SearchMode::Manual => None,
+                SearchMode::Collection => {
+                    Some("Collection: one card at a time; progress is saved between runs.")
+                }
+                SearchMode::Random => {
+                    Some("Random: 5 pages per batch; repeats automatically until cancelled.")
+                }
+            },
+            _ => None,
+        }
+    }
+
+    fn matches_form_fields(&self) -> Vec<FormField> {
+        vec![
+            FormField::new(
+                "m",
+                "min%",
+                format!("{:.0}%", self.params.min * 100.0),
                 TEXT,
-                CHIP_BG,
             ),
-            Span::raw(" "),
-            chip(format!(" {:.0}% ", ratio * 100.0), Color::Black, color),
-        ]);
-        let block = panel(title, PANEL_BORDER);
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        if inner.width < 10 || inner.height < 1 {
-            return;
-        }
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(0),
-            ])
-            .split(inner);
-
-        let found_line = Line::from(vec![
-            chip(" LIVE ", Color::Black, WARN),
-            Span::raw(" "),
-            Span::styled(
-                format!("{} matched so far", self.matches.len()),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            )
-        ]);
-        f.render_widget(Paragraph::new(found_line), rows[0]);
-
-        if rows[1].height > 0 {
-            let gauge = Gauge::default()
-                .gauge_style(Style::default().fg(color).bg(CHIP_BG))
-                .label(format!(
-                    " {}  ·  {}/{}  ·  {:.0}% ",
-                    phase,
-                    self.processed,
-                    self.total,
-                    ratio * 100.0
-                ))
-                .ratio(ratio);
-            f.render_widget(gauge, rows[1]);
-        }
-        if rows[2].height > 0 {
-            let hint = Line::from(vec![
-                Span::styled("Press ", Style::default().fg(DIM)),
-                key_chip("x"),
-                Span::styled(" to cancel the scan", Style::default().fg(DIM)),
-            ]);
-            f.render_widget(Paragraph::new(hint), rows[2]);
-        }
+            FormField::new(
+                "z",
+                "size>=",
+                self.params
+                    .min_size
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                TEXT,
+            ),
+            FormField::new(
+                "n",
+                "name",
+                self.params.name.clone().unwrap_or_else(|| "-".into()),
+                TEXT,
+            ),
+            FormField::new(
+                "c",
+                "cards",
+                if self.params.cards.is_empty() {
+                    "-".into()
+                } else {
+                    self.params.cards.join(", ")
+                },
+                TEXT,
+            ),
+            FormField::new(
+                "a",
+                "arena",
+                if self.params.skip_arena {
+                    "off".into()
+                } else {
+                    "on".into()
+                },
+                if self.params.skip_arena { MUTED } else { OK },
+            ),
+            FormField::new(
+                "e",
+                "errors",
+                if self.params.allow_errors {
+                    "shown".into()
+                } else {
+                    "hidden".into()
+                },
+                TEXT,
+            ),
+            FormField::new(
+                "s",
+                "sort",
+                format!(
+                    "{} {}",
+                    self.sort.label(),
+                    if self.sort_desc { "↓" } else { "↑" }
+                ),
+                TEXT,
+            ),
+            FormField::new("g", "group", self.group.label().to_string(), TEXT),
+            FormField::new(
+                "/",
+                "filter",
+                if self.quick_filter.is_empty() {
+                    "-".into()
+                } else {
+                    self.quick_filter.clone()
+                },
+                TEXT,
+            ),
+            FormField::new(
+                "f",
+                "format",
+                if self.format_filter.is_empty() {
+                    "all".into()
+                } else {
+                    self.format_filter.join(",")
+                },
+                TEXT,
+            ),
+        ]
     }
 
     fn draw_matches(&mut self, f: &mut Frame, area: Rect) {
         if area.width < 20 || area.height < 4 {
             return;
         }
-        let has_progress = self.scanning || !self.matches.is_empty();
-        let progress_h = if has_progress && area.height >= 16 {
-            5
-        } else {
-            0
-        };
-        let form_h = if area.height >= 24 {
-            12
-        } else {
-            area.height.saturating_sub(4).max(6)
-        };
+        let tier = Tier::for_area(area.width, area.height);
+        let fields = self.matches_form_fields();
+        let inner_w = area.width.saturating_sub(2).max(1) as usize;
+        let layout = FormLayout::layout(&fields, inner_w);
+        let rows = layout.rows.len().max(1) as u16;
+        self.matches_form_layout = layout;
+        let max_form_h = area.height.saturating_sub(3).max(3);
+        let form_h = (rows + 2).min(max_form_h);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(form_h),
-                Constraint::Length(progress_h),
-                Constraint::Min(1),
-            ])
+            .constraints([Constraint::Length(form_h), Constraint::Min(1)])
             .split(area);
 
-        self.draw_matches_form(f, chunks[0]);
-        if progress_h > 0 {
-            self.draw_progress(f, chunks[1]);
-        }
+        self.draw_matches_form(f, chunks[0], &fields);
 
-        let content = chunks[2];
-        if content.width >= 138 {
+        let content = chunks[1];
+        if tier == Tier::Wide {
             let hchunks = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([
-                    Constraint::Min(60),
+                    Constraint::Min(50),
                     Constraint::Length(1),
-                    Constraint::Length(40),
+                    Constraint::Length(38),
                 ])
                 .split(content);
             self.draw_matches_table(f, hchunks[0]);
@@ -3686,86 +3893,36 @@ impl App {
         }
     }
 
-    fn draw_matches_form(&self, f: &mut Frame, area: Rect) {
+    fn draw_matches_form(&self, f: &mut Frame, area: Rect, fields: &[FormField]) {
         let form_focused = self.matches_form_focused;
-        let title = Line::from(vec![
-            title_span("Matches"),
-            Span::raw("  "),
-            chip(
-                if self.scanning { " SCANNING " } else { " READY " },
+        let mut title = vec![title_span("Matches")];
+        if self.scanning {
+            title.push(Span::raw(" "));
+            title.push(chip(
+                format!(" SCAN {}% ", self.percent()),
                 Color::Black,
-                if self.scanning { WARN } else { OK },
-            ),
-            Span::raw(" "),
-            key_chip("r"),
-        ]);
-        let border = if form_focused { ACCENT } else { PANEL_BORDER };
-        let block = panel(title, border);
+                WARN,
+            ));
+            title.push(Span::styled(
+                format!(" {}/{} ", self.processed, self.total),
+                dim_style(),
+            ));
+        }
+        let border = if form_focused { FOCUS } else { BORDER };
+        let block = panel(Line::from(title), border);
         let inner = block.inner(area);
         f.render_widget(block, area);
         if inner.width < 10 || inner.height < 1 {
             return;
         }
 
-        let fields: [(&str, &str, String, Color); 10] = [
-            ("m", "min %", format!("{:.0}%", self.params.min * 100.0), TEXT),
-            ("z", "size>=", self.params.min_size.map(|v| v.to_string()).unwrap_or_else(|| "-".into()), TEXT),
-            ("n", "name", self.params.name.clone().unwrap_or_else(|| "-".into()), TEXT),
-            ("c", "cards", if self.params.cards.is_empty() { "-".into() } else { self.params.cards.join(", ") }, TEXT),
-            ("a", "arena", if self.params.skip_arena { "off".into() } else { "on".into() }, if self.params.skip_arena { DIM } else { OK }),
-            ("e", "errors", if self.params.allow_errors { "shown".into() } else { "hidden".into() }, TEXT),
-            ("s", "sort", self.sort.label().to_string(), TEXT),
-            ("g", "group", self.group.label().to_string(), TEXT),
-            ("/", "filter", if self.quick_filter.is_empty() { "-".into() } else { self.quick_filter.clone() }, TEXT),
-            ("f", "format", if self.format_filter.is_empty() { "all".into() } else { self.format_filter.join(",") }, TEXT),
-        ];
-
-        let mut lines: Vec<Line<'static>> = Vec::with_capacity(fields.len() + 1);
-        for (i, (key, label, value, color)) in fields.into_iter().enumerate() {
-            let selected = form_focused && self.matches_field_focus == i;
-            let marker = if selected {
-                Span::styled(" ▸ ", bold_style(ACCENT))
-            } else {
-                Span::raw("   ")
-            };
-            let value_style = if selected {
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(color)
-            };
-            let line = Line::from(vec![
-                marker,
-                key_chip(key),
-                Span::raw(" "),
-                Span::styled(format!("{label:<8}"), value_style),
-                Span::styled(format!(" {value} "), value_style),
-            ]);
-            let line = if selected {
-                line.style(Style::default().bg(SELECT_BG))
-            } else {
-                line
-            };
-            lines.push(line);
-        }
-        if inner.height as usize > lines.len() {
-            let hint = if form_focused {
-                key_hints_line(&[
-                    ("Enter", "edit/toggle"),
-                    ("r", "rescan"),
-                    ("x", "cancel"),
-                    ("Tab", "results"),
-                ])
-            } else {
-                key_hints_line(&[
-                    ("Tab", "edit filters"),
-                    ("Enter", "open deck"),
-                    ("r", "rescan"),
-                ])
-            };
-            lines.push(hint);
-        }
+        let lines = form_lines(
+            fields,
+            &self.matches_form_layout,
+            self.matches_field_focus,
+            form_focused,
+            inner.height as usize,
+        );
         f.render_widget(Paragraph::new(lines), inner);
     }
 
@@ -3793,7 +3950,12 @@ impl App {
             ),
             Span::styled(format!("group: {} ", self.group.label()), dim_style()),
         ]);
-        let block = panel(title, ACCENT);
+        let border = if self.matches_form_focused {
+            BORDER
+        } else {
+            FOCUS
+        };
+        let block = panel(title, border);
         let inner = block.inner(area);
         f.render_widget(block, area);
 
@@ -3844,13 +4006,13 @@ impl App {
             } else if !self.has_scanned {
                 vec![
                     empty_headline("No scan yet", TEXT),
-                    empty_hint("Set a filter (m/z/n/c/a) or press r to scan"),
+                    empty_hint("Set filters and press r to scan"),
                     empty_hint("Scans run only on demand, never automatically"),
                 ]
             } else {
                 vec![
                     empty_headline("No matching decks", TEXT),
-                    empty_hint("Change filters (m/z/n/c/a) and press r to rescan"),
+                    empty_hint("Adjust filters and press r to rescan"),
                     empty_hint("or clear the quick filter with Esc"),
                 ]
             };
@@ -3859,7 +4021,7 @@ impl App {
         }
 
         let end = (self.offset + rows_height).min(self.sorted_ids.len());
-        let mut rows: Vec<Row> = Vec::with_capacity(end.saturating_sub(self.offset));
+        let mut rows: Vec<Row<'static>> = Vec::with_capacity(end.saturating_sub(self.offset));
         for idx in self.offset..end {
             let Some(m) = self.matches.get(&self.sorted_ids[idx]) else {
                 continue;
@@ -3872,7 +4034,7 @@ impl App {
 
             let arena_cell = if !m.arena_checked {
                 if self.params.skip_arena {
-                    Cell::from(chip(" off ", DIM, BADGE_BG))
+                    Cell::from(chip(" off ", MUTED, BADGE_BG))
                 } else {
                     Cell::from(chip(" ··· ", WARN, BADGE_BG))
                 }
@@ -3894,7 +4056,7 @@ impl App {
             };
 
             let cells = vec![
-                Cell::from(if selected { "▸" } else { " " }).style(bold_style(ACCENT)),
+                Cell::from(if selected { "▸" } else { " " }).style(bold_style(FOCUS)),
                 Cell::from(Span::styled(m.provider_id.clone(), dim_style())),
                 Cell::from(Span::styled(
                     format!("{}/{}", m.owned, m.total),
@@ -3914,9 +4076,12 @@ impl App {
             rows.push(Row::new(cells).style(row_style));
         }
 
-        let table = Table::new(
+        draw_table(
+            f,
+            inner,
+            header,
             rows,
-            [
+            &[
                 Constraint::Length(2),
                 Constraint::Length(18),
                 Constraint::Length(9),
@@ -3926,15 +4091,11 @@ impl App {
                 Constraint::Length(5),
                 Constraint::Length(16),
             ],
-        )
-        .header(header)
-        .column_spacing(1);
-
-        f.render_widget(table, inner);
+        );
     }
 
     fn draw_selected_panel(&self, f: &mut Frame, area: Rect) {
-        let block = panel_str("Selected Deck", PANEL_BORDER);
+        let block = panel_str("Selected Deck", BORDER);
         let inner = block.inner(area);
         f.render_widget(block, area);
         if inner.width < 10 || inner.height < 3 {
@@ -3978,7 +4139,7 @@ impl App {
                     Style::default().fg(INFO).add_modifier(Modifier::BOLD),
                 ),
                 Span::raw("  "),
-                Span::styled(format!("#{}", m.provider_id), Style::default().fg(DIM)),
+                Span::styled(format!("#{}", m.provider_id), Style::default().fg(MUTED)),
             ]),
             Line::from(Span::styled(
                 m.name.clone(),
@@ -3986,7 +4147,7 @@ impl App {
             )),
             Line::from(""),
             Line::from(vec![
-                Span::styled("Owned  ", Style::default().fg(DIM)),
+                Span::styled("Owned  ", Style::default().fg(MUTED)),
                 Span::styled(
                     format!("{}/{}", m.owned, m.total),
                     Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
@@ -4011,20 +4172,20 @@ impl App {
             Style::default().fg(pct_color),
         )));
         lines.push(Line::from(vec![
-            Span::styled("Unique  ", Style::default().fg(DIM)),
+            Span::styled("Unique  ", Style::default().fg(MUTED)),
             Span::styled(m.unique_names.to_string(), Style::default().fg(TEXT)),
             Span::raw("   "),
-            Span::styled("Type  ", Style::default().fg(DIM)),
+            Span::styled("Type  ", Style::default().fg(MUTED)),
             Span::styled(
                 type_label,
                 Style::default().fg(type_color).add_modifier(Modifier::BOLD),
             ),
         ]));
 
-        let mut arena_spans = vec![Span::styled("Arena  ", Style::default().fg(DIM))];
+        let mut arena_spans = vec![Span::styled("Arena  ", Style::default().fg(MUTED))];
         if !m.arena_checked {
             if self.params.skip_arena {
-                arena_spans.push(chip(" off ", DIM, BADGE_BG));
+                arena_spans.push(chip(" off ", MUTED, BADGE_BG));
             } else {
                 arena_spans.push(chip(" ··· ", WARN, BADGE_BG));
             }
@@ -4044,7 +4205,7 @@ impl App {
         lines.push(Line::from(arena_spans));
         if let Some(issues) = m.arena.issues_text() {
             lines.push(Line::from(vec![
-                Span::styled("Issues ", Style::default().fg(DIM)),
+                Span::styled("Issues ", Style::default().fg(MUTED)),
                 Span::styled(
                     issues,
                     Style::default().fg(ERR).add_modifier(Modifier::BOLD),
@@ -4054,14 +4215,8 @@ impl App {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
             m.url.clone(),
-            Style::default().fg(DIM),
+            Style::default().fg(MUTED),
         )));
-        lines.push(Line::from(""));
-        lines.push(key_hints_line(&[
-            ("Enter", "details"),
-            ("o", "open"),
-            ("y", "copy URL"),
-        ]));
 
         let p = Paragraph::new(lines).wrap(Wrap { trim: false });
         f.render_widget(p, inner);
@@ -4069,7 +4224,7 @@ impl App {
 
     fn draw_deck(&mut self, f: &mut Frame, area: Rect) {
         let Some(detail) = self.detail.as_ref() else {
-            let block = panel_str("Deck", PANEL_BORDER);
+            let block = panel(Line::from(title_span("Deck")), BORDER);
             let lines = vec![
                 empty_headline("No deck selected", TEXT),
                 if self.status_error {
@@ -4083,17 +4238,24 @@ impl App {
             return;
         };
 
+        let tier = Tier::for_area(area.width, area.height);
+        let action_fields = deck_action_fields(self.arena_format);
+        let meta_inner_w = area.width.saturating_sub(2).max(1) as usize;
+        let action_layout = FormLayout::layout(&action_fields, meta_inner_w);
+        let action_rows = action_layout.rows.len().max(1) as u16;
+        let meta_h = (action_rows + 4).min(area.height.saturating_sub(4)).max(3);
         let parts = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(15), Constraint::Min(1)])
+            .constraints([Constraint::Length(meta_h), Constraint::Min(1)])
             .split(area);
 
-        // Actions panel (deck info + actions list)
         let title = Line::from(vec![
+            Span::raw(" "),
             Span::styled(
-                format!("#{} ", detail.provider_id),
-                Style::default().fg(DIM),
+                detail.url.clone(),
+                Style::default().fg(INFO).add_modifier(Modifier::UNDERLINED),
             ),
+            Span::raw("  "),
             Span::styled(
                 detail.name.clone(),
                 Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
@@ -4105,102 +4267,56 @@ impl App {
             ),
             source_span(detail.source.as_deref()),
         ]);
-        let block = panel(title, if self.deck_form_focused { ACCENT } else { PANEL_BORDER });
+        let block = panel(title, BORDER);
         let inner = block.inner(parts[0]);
         f.render_widget(block, parts[0]);
-
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        lines.push(Line::from(vec![
-            Span::styled("Owned ", Style::default().fg(DIM)),
-            Span::styled(
-                format!("{}/{}", detail.owned_total, detail.need_total),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(" "),
-            Span::styled(
-                format!("({:.1}%)", detail.ratio() * 100.0),
-                Style::default()
-                    .fg(ratio_color(detail.ratio()))
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::raw("   "),
-            Span::styled("Unique cards ", Style::default().fg(DIM)),
-            Span::styled(detail.cards.len().to_string(), Style::default().fg(TEXT)),
-        ]));
-        lines.push(wildcard_line(
-            detail,
-            self.detail_meta_pending,
-            self.detail_meta_error.as_deref(),
-        ));
-        lines.push(arena_summary_line(
-            self.detail_arena.as_ref(),
-            self.detail_arena_pending,
-            self.detail_arena_error.as_deref(),
-            self.arena_format,
-        ));
-
-        let fields: [(&str, &str); 9] = [
-            ("Enter", "open card info link"),
-            ("w", "load Arena wildcards"),
-            ("a", "check Arena legality"),
-            ("f", "cycle Arena format"),
-            ("m", "Find decks containing selected card"),
-            ("s", "search decks by selected card"),
-            ("e", "export decklist"),
-            ("o", "open deck URL"),
-            ("y", "copy deck URL"),
-        ];
-        for (i, (key, label)) in fields.into_iter().enumerate() {
-            let selected = self.deck_form_focused && self.deck_field_focus == i;
-            let marker = if selected {
-                Span::styled(" \u{25b8} ", bold_style(ACCENT))
-            } else {
-                Span::raw("   ")
-            };
-            let label_style = if selected {
-                bold_style(ACCENT)
-            } else {
-                dim_style()
-            };
-            let value_style = if selected {
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(TEXT)
-            };
-            let line = Line::from(vec![
-                marker,
-                key_chip(key),
-                Span::styled(format!("{label:<24}"), value_style),
-            ]);
-            let line = if selected {
-                line.style(Style::default().bg(SELECT_BG))
-            } else {
-                line
-            };
-            let _ = label_style;
-            lines.push(line);
-        }
-        if inner.height as usize > lines.len() {
-            let hint = if self.deck_form_focused {
-                key_hints_line(&[
-                    ("Enter", "View deck"),
-                    ("Esc", "back"),
-                ])
-            } else {
-                key_hints_line(&[
-                    ("Tab", "Actions"),
-                    ("Enter", "card info"),
-                ])
-            };
-            lines.push(hint);
-        }
         if inner.width >= 10 && inner.height >= 1 {
+            let mut lines: Vec<Line<'static>> = form_lines(
+                &action_fields,
+                &FormLayout::layout(&action_fields, inner.width as usize),
+                0,
+                false,
+                inner.height as usize,
+            );
+            let mut owned = vec![
+                Span::styled("Owned ", Style::default().fg(MUTED)),
+                Span::styled(
+                    format!("{}/{}", detail.owned_total, detail.need_total),
+                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    format!("({:.1}%)", detail.ratio() * 100.0),
+                    Style::default()
+                        .fg(ratio_color(detail.ratio()))
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(
+                    format!("{} unique", detail.cards.len()),
+                    Style::default().fg(MUTED),
+                ),
+                Span::raw("  "),
+            ];
+            owned.extend(wildcard_spans(
+                detail,
+                self.detail_meta_pending,
+                self.detail_meta_error.as_deref(),
+            ));
+            if (lines.len() as u16) < inner.height {
+                lines.push(Line::from(owned));
+            }
+            if (lines.len() as u16) < inner.height {
+                lines.push(arena_summary_line(
+                    self.detail_arena.as_ref(),
+                    self.detail_arena_pending,
+                    self.detail_arena_error.as_deref(),
+                    self.arena_format,
+                ));
+            }
             f.render_widget(Paragraph::new(lines), inner);
         }
 
-        // Cards table (content panel stretched to full remaining height)
         let position = if detail.cards.is_empty() {
             "0/0".to_string()
         } else {
@@ -4211,7 +4327,7 @@ impl App {
             Span::styled(format!("{} shown ", detail.cards.len()), text_style()),
             Span::styled(format!("[{position}] "), bold_style(WARN)),
         ]);
-        let cards_block = panel(cards_title, ACCENT);
+        let cards_block = panel(cards_title, FOCUS);
         let inner = cards_block.inner(parts[1]);
         f.render_widget(cards_block, parts[1]);
         if inner.height < 2 || inner.width < 10 {
@@ -4231,7 +4347,9 @@ impl App {
         }
 
         let end = (self.detail_offset + rows_height).min(detail.cards.len());
-        let mut rows: Vec<Row> = Vec::with_capacity(end.saturating_sub(self.detail_offset));
+        let mut rows: Vec<Row<'static>> =
+            Vec::with_capacity(end.saturating_sub(self.detail_offset));
+        let compact = tier == Tier::Compact;
         for idx in self.detail_offset..end {
             let c = &detail.cards[idx];
             let selected = idx == self.detail_selected;
@@ -4243,348 +4361,154 @@ impl App {
                 ("✗", ERR, ERR_BG)
             };
 
-            let cells = vec![
+            let mut cells = vec![
                 Cell::from(Span::styled(
                     format!("{}/{}", c.owned, c.need),
                     Style::default().fg(if c.complete { OK } else { ERR }),
                 )),
                 Cell::from(Span::styled(c.set.clone(), Style::default().fg(INFO))),
                 Cell::from(Span::styled(c.name.clone(), Style::default().fg(TEXT))),
-                Cell::from(Span::styled(c.cn.clone(), Style::default().fg(DIM))),
-                Cell::from(Span::styled(
+            ];
+            if !compact {
+                cells.push(Cell::from(Span::styled(
+                    c.cn.clone(),
+                    Style::default().fg(MUTED),
+                )));
+                cells.push(Cell::from(Span::styled(
                     if c.via.is_empty() {
                         "-".to_string()
                     } else {
                         c.via.clone()
                     },
-                    Style::default().fg(DIM),
-                )),
-                {
-                    let status = self
-                        .detail_arena_cards
-                        .iter()
-                        .find(|arena_card| arena_card.name == c.name)
-                        .map(|arena_card| arena_card.status.clone())
-                        .unwrap_or_else(|| {
-                            if self.detail_arena_pending {
-                                "...".to_string()
-                            } else {
-                                "-".to_string()
-                            }
-                        });
-                    let color = if status == "Legal" {
-                        OK
-                    } else if status.contains("Banned") || status.contains("Not on Arena") {
-                        ERR
-                    } else if status == "-" || status == "..." {
-                        DIM
+                    Style::default().fg(MUTED),
+                )));
+            }
+            let status = self
+                .detail_arena_cards
+                .iter()
+                .find(|arena_card| arena_card.name == c.name)
+                .map(|arena_card| arena_card.status.clone())
+                .unwrap_or_else(|| {
+                    if self.detail_arena_pending {
+                        "...".to_string()
                     } else {
-                        WARN
-                    };
-                    Cell::from(Span::styled(status, Style::default().fg(color)))
-                },
-                Cell::from(Span::styled(
-                    format!(" {mark} "),
-                    Style::default()
-                        .fg(mark_color)
-                        .bg(mark_bg)
-                        .add_modifier(Modifier::BOLD),
-                )),
-            ];
+                        "-".to_string()
+                    }
+                });
+            let color = if status == "Legal" {
+                OK
+            } else if status.contains("Banned") || status.contains("Not on Arena") {
+                ERR
+            } else if status == "-" || status == "..." {
+                MUTED
+            } else {
+                WARN
+            };
+            cells.push(Cell::from(Span::styled(status, Style::default().fg(color))));
+            cells.push(Cell::from(Span::styled(
+                format!(" {mark} "),
+                Style::default()
+                    .fg(mark_color)
+                    .bg(mark_bg)
+                    .add_modifier(Modifier::BOLD),
+            )));
             rows.push(Row::new(cells).style(row_style));
         }
 
-        let header = table_header(&["Own/Need", "Set", "Name", "CN", "Via", "Arena", "Mark"]);
+        if compact {
+            draw_table(
+                f,
+                inner,
+                table_header(&["Own/Need", "Set", "Name", "Arena", "Mark"]),
+                rows,
+                &[
+                    Constraint::Length(9),
+                    Constraint::Length(5),
+                    Constraint::Min(14),
+                    Constraint::Length(10),
+                    Constraint::Length(6),
+                ],
+            );
+        } else {
+            draw_table(
+                f,
+                inner,
+                table_header(&["Own/Need", "Set", "Name", "CN", "Via", "Arena", "Mark"]),
+                rows,
+                &[
+                    Constraint::Length(9),
+                    Constraint::Length(5),
+                    Constraint::Min(18),
+                    Constraint::Length(5),
+                    Constraint::Length(5),
+                    Constraint::Length(10),
+                    Constraint::Length(6),
+                ],
+            );
+        }
+    }
 
-        let table = Table::new(
-            rows,
-            [
-                Constraint::Length(9),
-                Constraint::Length(5),
-                Constraint::Min(18),
-                Constraint::Length(5),
-                Constraint::Length(5),
-                Constraint::Length(10),
-                Constraint::Length(6),
-            ],
-        )
-        .header(header)
-        .column_spacing(1);
-        f.render_widget(table, inner);
+    fn search_panel_height(&self, width: u16) -> u16 {
+        let inner_w = width.saturating_sub(2).max(1) as usize;
+        let content_rows = match self.search.mode {
+            SearchMode::Manual => {
+                let fields = manual_search_fields(&self.search);
+                FormLayout::layout(&fields, inner_w).rows.len().max(1) + 1
+            }
+            SearchMode::Collection => {
+                let fields = collection_summary_fields(&self.search);
+                FormLayout::layout(&fields, inner_w).rows.len().max(1)
+                    + 1
+                    + usize::from(self.search.auto_parse_error.is_some())
+                    + 1
+            }
+            SearchMode::Random => {
+                let fields = search_summary_fields(&self.search);
+                FormLayout::layout(&fields, inner_w).rows.len().max(1) + 1 + 1
+            }
+        };
+        (content_rows as u16 + 2).max(4)
     }
 
     fn draw_search(&mut self, f: &mut Frame, area: Rect) {
         if area.width < 20 || area.height < 4 {
             return;
         }
-        let has_progress =
-            self.search.running || self.search.found > 0 || !self.search.message.is_empty();
-        let progress_h = if has_progress && area.height >= 16 {
-            6
-        } else {
-            0
-        };
-        let form_h = if area.height >= 18 {
-            9
-        } else {
-            area.height.saturating_sub(progress_h).min(9).max(3)
-        };
+        let panel_h = self
+            .search_panel_height(area.width)
+            .min(area.height.saturating_sub(3))
+            .max(3);
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(form_h),
-                Constraint::Length(progress_h),
-                Constraint::Min(1),
-            ])
+            .constraints([Constraint::Length(panel_h), Constraint::Min(1)])
             .split(area);
-
-        match self.search.mode {
-            SearchMode::Manual => self.draw_search_form(f, chunks[0]),
-            SearchMode::Collection => self.draw_collection_search_panel(f, chunks[0]),
-            SearchMode::Random => self.draw_random_search_panel(f, chunks[0]),
-        }
-        if progress_h > 0 {
-            self.draw_search_progress(f, chunks[1]);
-        }
-        self.draw_search_results(f, chunks[2]);
+        self.draw_search_panel(f, chunks[0]);
+        self.draw_search_results(f, chunks[1]);
     }
 
-    fn draw_collection_search_panel(&self, f: &mut Frame, area: Rect) {
-        let title = Line::from(vec![
-            title_span("Search Collection"),
-            source_span(Some(self.search.source.label())),
-            Span::raw("  "),
-            chip(" AUTO ", Color::Black, ACCENT2),
-            Span::raw(" "),
-            key_chip("a"),
-            chip(
-                if self.search.auto_running {
-                    " AUTO RUNNING "
-                } else {
-                    " AUTO READY "
-                },
-                Color::Black,
-                if self.search.auto_running { WARN } else { OK },
-            ),
-        ]);
-        let border = if self.search.auto_running {
-            WARN
+    fn mode_tab(&self, mode: SearchMode, label: &'static str) -> Span<'static> {
+        let color = search_mode_color(mode);
+        if self.search.mode == mode {
+            chip(format!(" {label} "), Color::Black, color)
         } else {
-            PANEL_BORDER
-        };
-        let block = panel(title, border);
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        if inner.width < 10 || inner.height < 1 {
-            return;
-        }
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        let current = if self.search.auto_cards.is_empty() {
-            "no collection cards".to_string()
-        } else {
-            let idx = self
-                .search
-                .auto_index
-                .min(self.search.auto_cards.len().saturating_sub(1));
-            format!(
-                "{}/{}: {}",
-                idx + 1,
-                self.search.auto_cards.len(),
-                self.search.auto_cards[idx]
-            )
-        };
-        let source_label = match self.search.auto_source {
-            AutoSource::Collection => "collection",
-            AutoSource::Clipboard => "clipboard",
-        };
-        lines.push(Line::from(vec![
-            key_chip("c"), Span::raw(" "),
-            Span::styled("toggle source  ", dim_style()),
-            chip(format!(" {} ", source_label.to_uppercase()), Color::Black, ACCENT2),
-        ]));
-        if let Some(err) = &self.search.auto_parse_error {
-            lines.push(Line::from(Span::styled(err.clone(), Style::default().fg(ERR))));
-        }
-        lines.push(Line::from(vec![
-            Span::styled("Mode ", dim_style()),
-            chip(" COLLECTION AUTO ", Color::Black, ACCENT2),
-            Span::raw("  "),
-            Span::styled("Current card ", dim_style()),
-            Span::styled(current, text_style().add_modifier(Modifier::BOLD)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("Source ", dim_style()),
-            source_span(Some(self.search.source.label())),
-            Span::raw("  "),
-            Span::styled("Formats ", dim_style()),
-            Span::styled(
-                if self.search.formats.is_empty() {
-                    "all formats".into()
-                } else if self.search.formats.len() <= 3 {
-                    self.search.formats_display()
-                } else {
-                    format!("{} +{} more", self.search.formats[..3].join(", "), self.search.formats.len() - 3)
-                },
-                text_style(),
-            ),
-            Span::raw("  "),
-            Span::styled("Limit ", dim_style()),
-            Span::styled(self.search.limit.clone(), text_style()),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("State ", dim_style()),
-            chip(
-                if self.search.auto_running {
-                    " RUNNING "
-                } else {
-                    " READY "
-                },
-                Color::Black,
-                if self.search.auto_running { WARN } else { OK },
-            ),
-            Span::raw("  "),
-            Span::styled("Found so far ", dim_style()),
-            Span::styled(self.search.results.len().to_string(), bold_style(ACCENT)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("Controls ", dim_style()),
-            key_chip("a"),
-            Span::styled(" manual mode  ", dim_style()),
-            key_chip("s"),
-            Span::styled(" start auto  ", dim_style()),
-            key_chip("x"),
-            Span::styled(" cancel  ", dim_style()),
-            key_chip("R"),
-            Span::styled(" reset state  ", dim_style()),
-            key_chip("f"),
-            Span::styled(" formats", dim_style()),
-        ]));
-        if inner.height >= lines.len() as u16 {
-            f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+            chip(format!(" {label} "), color, SURFACE)
         }
     }
 
-    fn draw_random_search_panel(&self, f: &mut Frame, area: Rect) {
-        let title = Line::from(vec![
-            title_span("Random Deck Discovery"),
-            source_span(Some(self.search.source.label())),
-            Span::raw("  "),
-            chip(" RANDOM ", Color::Black, ACCENT2),
-            Span::raw(" "),
-            key_chip("a"),
-            chip(
-                if self.search.running {
-                    " RUNNING "
-                } else {
-                    " READY "
-                },
-                Color::Black,
-                if self.search.running { WARN } else { OK },
-            ),
-        ]);
-        let border = if self.search.running {
-            WARN
-        } else {
-            PANEL_BORDER
-        };
-        let block = panel(title, border);
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        if inner.width < 10 || inner.height < 1 {
-            return;
-        }
-        let mut lines: Vec<Line<'static>> = Vec::new();
-        let formats = if self.search.formats.is_empty() {
-            "all formats".to_string()
-        } else if self.search.formats.len() <= 4 {
-            self.search.formats_display()
-        } else {
-            format!(
-                "{} +{} more",
-                self.search.formats[..4].join(", "),
-                self.search.formats.len() - 4
-            )
-        };
-        lines.push(Line::from(vec![
-            Span::styled("Mode ", dim_style()),
-            chip(" RANDOM DOWNLOAD ", Color::Black, ACCENT2),
-            Span::raw("  "),
-            Span::styled("Batch ", dim_style()),
-            Span::styled("5 random search pages", bold_style(TEXT)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("Source ", dim_style()),
-            source_span(Some(self.search.source.label())),
-            Span::raw("  "),
-            Span::styled("Formats ", dim_style()),
-            Span::styled(formats, text_style()),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("State ", dim_style()),
-            chip(
-                if self.search.running {
-                    " RUNNING "
-                } else {
-                    " READY "
-                },
-                Color::Black,
-                if self.search.running { WARN } else { OK },
-            ),
-            Span::raw("  "),
-            Span::styled("Found so far ", dim_style()),
-            Span::styled(self.search.results.len().to_string(), bold_style(ACCENT)),
-            Span::raw("  "),
-            Span::styled("Downloaded ", dim_style()),
-            Span::styled(self.search.fetched.to_string(), bold_style(OK)),
-        ]));
-        let second = if self.search.results.is_empty() {
-            if self.search.running {
-                "Waiting for random pages...".to_string()
-            } else {
-                "Press s to start random downloads.".to_string()
-            }
-        } else {
-            self.search.message.clone()
-        };
-        lines.push(Line::from(Span::styled(second, dim_style())));
-        lines.push(Line::from(vec![
-            key_chip("s"),
-            Span::styled(" start  ", dim_style()),
-            key_chip("x"),
-            Span::styled(" cancel  ", dim_style()),
-            key_chip("f"),
-            Span::styled(" formats  ", dim_style()),
-            key_chip("Tab"),
-            Span::styled(" results  ", dim_style()),
-            key_chip("a"),
-            Span::styled(" mode", dim_style()),
-        ]));
-        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
-    }
-
-    fn draw_search_form(&self, f: &mut Frame, area: Rect) {
+    fn draw_search_panel(&mut self, f: &mut Frame, area: Rect) {
         let form_focused = !self.search.focus_results;
         let title = Line::from(vec![
-            title_span("Search Decks"),
-            source_span(Some(self.search.source.label())),
-            Span::raw("  "),
-            chip(
-                if self.search.mode == SearchMode::Manual {
-                    " MANUAL "
-                } else {
-                    " AUTO "
-                },
-                Color::Black,
-                if self.search.mode == SearchMode::Manual {
-                    ACCENT
-                } else {
-                    ACCENT2
-                },
-            ),
+            title_span("Search"),
+            self.mode_tab(SearchMode::Manual, "Manual"),
+            Span::raw(" "),
+            self.mode_tab(SearchMode::Collection, "Collection"),
+            Span::raw(" "),
+            self.mode_tab(SearchMode::Random, "Random"),
             Span::raw(" "),
             key_chip("a"),
+            Span::styled(" switch ", dim_style()),
         ]);
-        let border = if form_focused { ACCENT } else { PANEL_BORDER };
+        let border = if form_focused { FOCUS } else { BORDER };
         let block = panel(title, border);
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -4592,120 +4516,98 @@ impl App {
             return;
         }
 
-        let fields: [(&str, String, Color); 6] = [
-            (
-                "Source",
-                self.search.source.label().to_string(),
-                match self.search.source {
-                    SearchSource::Archidekt => ARCH_COLOR,
-                    SearchSource::Moxfield => MOX_COLOR,
-                },
-            ),
-            (
-                "Card name",
-                if self.search.card_lookup_pending && self.search.card_name.is_empty() {
-                    "checking...".into()
-                } else if self.search.card_name.is_empty() {
-                    "any".into()
-                } else {
-                    self.search.card_name.clone()
-                },
-                if self.search.card_lookup_pending {
-                    WARN
-                } else if self.search.card_name.is_empty() {
-                    DIM
-                } else {
-                    TEXT
-                },
-            ),
-            (
-                "Deck name",
-                if self.search.deck_name.is_empty() {
-                    "any".into()
-                } else {
-                    self.search.deck_name.clone()
-                },
-                if self.search.deck_name.is_empty() {
-                    DIM
-                } else {
-                    TEXT
-                },
-            ),
-            (
-                "Formats",
-                self.search.formats_display(),
-                if self.search.formats.is_empty() {
-                    DIM
-                } else {
-                    TEXT
-                },
-            ),
-            ("Limit", self.search.limit.clone(), TEXT),
-            (
-                "Force refetch",
-                if self.search.force {
-                    "yes".into()
-                } else {
-                    "no".into()
-                },
-                if self.search.force { OK } else { DIM },
-            ),
-        ];
+        let progress = self.search_progress_line();
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        match self.search.mode {
+            SearchMode::Manual => {
+                let fields = manual_search_fields(&self.search);
+                let layout = FormLayout::layout(&fields, inner.width as usize);
+                self.search.form_layout = layout;
+                let rows = form_lines(
+                    &fields,
+                    &self.search.form_layout,
+                    self.search.field_focus,
+                    form_focused,
+                    (inner.height as usize).saturating_sub(1),
+                );
+                lines.extend(rows);
+                lines.push(progress);
+            }
+            SearchMode::Collection => {
+                let fields = collection_summary_fields(&self.search);
+                let layout = FormLayout::layout(&fields, inner.width as usize);
+                lines.extend(form_lines(
+                    &fields,
+                    &layout,
+                    0,
+                    false,
+                    inner.height as usize,
+                ));
 
-        let mut lines: Vec<Line<'static>> = Vec::with_capacity(fields.len() + 1);
-        for (i, (label, value, color)) in fields.into_iter().enumerate() {
-            let selected = form_focused && self.search.field_focus == i;
-            let marker = if selected {
-                Span::styled(" ▸ ", bold_style(ACCENT))
-            } else {
-                Span::raw("   ")
-            };
-            let label_style = if selected {
-                bold_style(ACCENT)
-            } else {
-                dim_style()
-            };
-            let value_style = if selected {
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(color)
-            };
-            let line = Line::from(vec![
-                marker,
-                Span::styled(format!("{label:<14}"), label_style),
-                Span::styled(format!(" {value} "), value_style),
-            ]);
-            let line = if selected {
-                line.style(Style::default().bg(SELECT_BG))
-            } else {
-                line
-            };
-            lines.push(line);
+                let current = if self.search.auto_cards.is_empty() {
+                    "no cards".to_string()
+                } else {
+                    let idx = self
+                        .search
+                        .auto_index
+                        .min(self.search.auto_cards.len().saturating_sub(1));
+                    let remaining = inner.width.saturating_sub(34) as usize;
+                    format!(
+                        "{}/{}: {}",
+                        idx + 1,
+                        self.search.auto_cards.len(),
+                        truncate_chars(&self.search.auto_cards[idx], remaining.max(8))
+                    )
+                };
+                lines.push(Line::from(vec![
+                    Span::styled(" Current ", dim_style()),
+                    Span::styled(current, text_style().add_modifier(Modifier::BOLD)),
+                    Span::raw("  "),
+                    Span::styled("Saved ", dim_style()),
+                    Span::styled(
+                        format!(
+                            "{}/{}",
+                            self.search.auto_completed.len(),
+                            self.search.auto_cards.len()
+                        ),
+                        bold_style(ACCENT2),
+                    ),
+                ]));
+
+                if let Some(err) = &self.search.auto_parse_error {
+                    lines.push(Line::from(Span::styled(
+                        truncate_chars(err, inner.width as usize),
+                        Style::default().fg(ERR),
+                    )));
+                }
+                lines.push(progress);
+            }
+            SearchMode::Random => {
+                let fields = search_summary_fields(&self.search);
+                let layout = FormLayout::layout(&fields, inner.width as usize);
+                lines.extend(form_lines(
+                    &fields,
+                    &layout,
+                    0,
+                    false,
+                    inner.height as usize,
+                ));
+                lines.push(Line::from(vec![
+                    Span::styled(" Batch ", dim_style()),
+                    Span::styled("5 pages", bold_style(TEXT)),
+                    Span::styled(
+                        " · random formats · downloads immediately · repeats until x",
+                        dim_style(),
+                    ),
+                ]));
+                lines.push(progress);
+            }
         }
-        if inner.height as usize > lines.len() {
-            let hint = if form_focused {
-                key_hints_line(&[
-                    ("Enter", "edit/toggle"),
-                    ("s", "search"),
-                    ("x", "cancel"),
-                    ("Tab", "results"),
-                ])
-            } else {
-                key_hints_line(&[
-                    ("Tab", "edit filters"),
-                    ("Enter", "open deck"),
-                    ("f", "formats"),
-                    ("s", "search"),
-                ])
-            };
-            lines.push(hint);
-        }
-        f.render_widget(Paragraph::new(lines), inner);
+        let visible: Vec<Line<'static>> = lines.into_iter().take(inner.height as usize).collect();
+        f.render_widget(Paragraph::new(visible), inner);
     }
 
-    fn draw_search_progress(&self, f: &mut Frame, area: Rect) {
+    fn search_progress_line(&self) -> Line<'static> {
         let processed = self.search.fetched + self.search.skipped;
         let total = if self.search.found > 0 {
             self.search.found
@@ -4717,53 +4619,32 @@ impl App {
         } else {
             0.0
         };
-        let (state, state_color) = if self.search.running {
-            ("SEARCHING", WARN)
+        let color = if self.search.running {
+            WARN
         } else if self.search.message.starts_with("Error") {
-            ("ERROR", ERR)
+            ERR
         } else if self.search.message.starts_with("Cancelled") {
-            ("CANCELLED", WARN)
+            WARN
         } else {
-            ("DONE", OK)
+            OK
         };
-        let state_bg = if self.search.running {
-            WARN_BG
-        } else if self.search.message.starts_with("Error") {
-            ERR_BG
-        } else if self.search.message.starts_with("Cancelled") {
-            WARN_BG
+        let (gauge_ratio, gauge_text) = if self.search.waiting && self.search.wait_total > 0 {
+            let remaining = self.search.wait_remaining as f64;
+            let total_wait = self.search.wait_total as f64;
+            (
+                (1.0 - (remaining / total_wait)).clamp(0.0, 1.0),
+                format!("wait {}s", self.search.wait_remaining),
+            )
         } else {
-            OK_BG
+            (ratio, format!("{:.0}%", ratio * 100.0))
         };
-        let title = Line::from(vec![
-            title_span("Search Progress"),
-            chip(format!(" {state} "), state_color, state_bg),
-        ]);
-        let block = panel(title, PANEL_BORDER);
-        let inner = block.inner(area);
-        f.render_widget(block, area);
-        if inner.width < 10 || inner.height < 1 {
-            return;
-        }
-        let rows = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(2),
-                Constraint::Length(1),
-                Constraint::Min(0),
-            ])
-            .split(inner);
-
-        let summary = Line::from(vec![
-            chip(format!(" FOUND {} ", self.search.found), TEXT, BADGE_BG),
-            Span::raw(" "),
-            chip(format!(" SAVED {} ", self.search.fetched), OK, OK_BG),
-            Span::raw(" "),
-            chip(format!(" SKIPPED {} ", self.search.skipped), WARN, WARN_BG),
-        ]);
-        f.render_widget(Paragraph::new(summary), rows[0]);
-
+        let bar_width = 10usize;
+        let filled = ((gauge_ratio) * bar_width as f64).round() as usize;
+        let bar = format!(
+            "{}{}",
+            "█".repeat(filled.min(bar_width)),
+            "░".repeat(bar_width.saturating_sub(filled))
+        );
         let msg = if self.search.message.is_empty() {
             "Ready".to_string()
         } else {
@@ -4774,56 +4655,22 @@ impl App {
         } else if self.search.running {
             TEXT
         } else {
-            DIM
+            MUTED
         };
-        f.render_widget(
-            Paragraph::new(Line::from(Span::styled(
-                format!(" {msg}"),
-                Style::default().fg(msg_color),
-            )))
-            .wrap(Wrap { trim: true }),
-            rows[1],
-        );
-
-        if rows[2].height > 0 {
-            let (gauge_ratio, gauge_label) = if self.search.waiting && self.search.wait_total > 0 {
-                let remaining = self.search.wait_remaining as f64;
-                let total_wait = self.search.wait_total as f64;
-                let ratio = (1.0 - (remaining / total_wait)).clamp(0.0, 1.0);
-                (
-                    ratio,
-                    format!(" waiting {}s / {}s ", self.search.wait_remaining, self.search.wait_total),
-                )
-            } else {
-                (
-                    ratio,
-                    format!(" {}/{}  ·  {:.0}% ", processed, total, ratio * 100.0),
-                )
-            };
-            let gauge = Gauge::default()
-                .gauge_style(Style::default().fg(state_color).bg(CHIP_BG))
-                .label(gauge_label)
-                .ratio(gauge_ratio);
-            f.render_widget(gauge, rows[2]);
-        }
-        if rows[3].height > 0 {
-            let hint = if self.search.running {
-                Line::from(vec![
-                    Span::styled("Press ", dim_style()),
-                    key_chip("x"),
-                    Span::styled(" to cancel search", dim_style()),
-                ])
-            } else {
-                Line::from(vec![
-                    Span::styled("Press ", dim_style()),
-                    key_chip("s"),
-                    Span::styled(" to search again, ", dim_style()),
-                    key_chip("r"),
-                    Span::styled(" to rescan matches", dim_style()),
-                ])
-            };
-            f.render_widget(Paragraph::new(hint), rows[3]);
-        }
+        Line::from(vec![
+            Span::styled(
+                format!(" {bar} "),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("{gauge_text} "), bold_style(TEXT)),
+            chip(format!(" FOUND {} ", self.search.found), TEXT, BADGE_BG),
+            Span::raw(" "),
+            chip(format!(" SAVED {} ", self.search.fetched), OK, OK_BG),
+            Span::raw(" "),
+            chip(format!(" SKIPPED {} ", self.search.skipped), WARN, WARN_BG),
+            Span::raw("  "),
+            Span::styled(msg, Style::default().fg(msg_color)),
+        ])
     }
 
     fn draw_search_results(&mut self, f: &mut Frame, area: Rect) {
@@ -4842,11 +4689,7 @@ impl App {
             Span::styled(format!(" / {} saved ", self.search.fetched), dim_style()),
             Span::styled(format!("[{position}] "), bold_style(WARN)),
         ]);
-        let border = if results_focused {
-            ACCENT
-        } else {
-            PANEL_BORDER
-        };
+        let border = if results_focused { FOCUS } else { BORDER };
         let block = panel(title, border);
         let inner = block.inner(area);
         f.render_widget(block, area);
@@ -4883,7 +4726,7 @@ impl App {
             } else {
                 vec![
                     empty_headline("No decks found yet", TEXT),
-                    empty_hint("Set filters, then press s to search Archidekt / Moxfield."),
+                    empty_hint("Set filters, then press s to search."),
                     empty_hint("Results are saved to the DB and can be opened with Enter."),
                 ]
             };
@@ -4892,7 +4735,8 @@ impl App {
         }
 
         let end = (self.search.offset + rows_height).min(self.search.results.len());
-        let mut rows: Vec<Row> = Vec::with_capacity(end.saturating_sub(self.search.offset));
+        let mut rows: Vec<Row<'static>> =
+            Vec::with_capacity(end.saturating_sub(self.search.offset));
         for idx in self.search.offset..end {
             let item = &self.search.results[idx];
             let selected = idx == self.search.selected;
@@ -4902,7 +4746,7 @@ impl App {
                 other => other.label(),
             };
             let cells = vec![
-                Cell::from(if selected { "▸" } else { " " }).style(bold_style(ACCENT)),
+                Cell::from(if selected { "▸" } else { " " }).style(bold_style(FOCUS)),
                 Cell::from(Span::styled(item.id.clone(), dim_style())),
                 Cell::from(Span::styled(item.name.clone(), Style::default().fg(TEXT))),
                 Cell::from(Span::styled(item.format.clone(), Style::default().fg(INFO))),
@@ -4921,72 +4765,53 @@ impl App {
             rows.push(Row::new(cells).style(row_style));
         }
 
-        let table = Table::new(
+        draw_table(
+            f,
+            inner,
+            header,
             rows,
-            [
+            &[
                 Constraint::Length(2),
                 Constraint::Length(18),
-                Constraint::Min(24),
+                Constraint::Min(20),
                 Constraint::Length(11),
                 Constraint::Length(6),
                 Constraint::Length(7),
                 Constraint::Length(10),
             ],
-        )
-        .header(header)
-        .column_spacing(1);
-        f.render_widget(table, inner);
+        );
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
-        let hints = match self.screen {
-            Screen::Matches => key_hints_line(&[
-                ("Tab", "pane"),
-                ("Enter", "edit/open"),
-                ("r", "rescan"),
-                ("x", "cancel"),
-                ("?", "help"),
-                ("q q", "quit (daemon stays)"),
-            ]),
-            Screen::Deck => key_hints_line(&[
-                ("Tab", "pane"),
-                ("Enter", "edit/run"),
-                ("Esc", "back"),
-                ("?", "help"),
-                ("q q", "quit (daemon stays)"),
-            ]),
-            Screen::Search => key_hints_line(&[
-                ("Tab", "pane"),
-                ("Enter", "open/edit"),
-                ("a", "next mode"),
-                ("f", "formats"),
-                ("s", "search"),
-                ("x", "cancel"),
-                ("?", "help"),
-                ("q q", "quit (daemon stays)"),
-            ]),
-        };
-        let (badge, badge_fg, badge_bg) = if self.status_error {
-            ("ERROR", Color::Black, ERR)
-        } else if self.scanning {
-            ("SCAN", Color::Black, WARN)
-        } else if self.search.running {
-            ("SEARCH", Color::Black, ACCENT)
-        } else {
-            ("READY", Color::Black, OK)
-        };
+        if area.height == 0 {
+            return;
+        }
+        let items = self.footer_items();
+        let hints = key_hints_line(&items);
+        let (badge, badge_color) = self.global_state();
         let status_style = if self.status_error {
             Style::default().fg(ERR).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(TEXT)
         };
+        let status_text = if self.status.is_empty() {
+            "Ready.".to_string()
+        } else {
+            self.status.clone()
+        };
         let status_line = Line::from(vec![
-            chip(format!(" {badge} "), badge_fg, badge_bg),
+            chip(format!(" {badge} "), Color::Black, badge_color),
             Span::raw(" "),
-            Span::styled(self.status.clone(), status_style),
+            Span::styled(status_text, status_style),
         ]);
-        let footer = Paragraph::new(vec![hints, status_line]).wrap(Wrap { trim: true });
-        f.render_widget(footer, area);
+        let lines = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(area);
+        f.render_widget(Paragraph::new(hints), lines[0]);
+        if lines[1].height > 0 {
+            f.render_widget(Paragraph::new(status_line), lines[1]);
+        }
     }
 
     fn draw_modal(&self, f: &mut Frame, area: Rect) {
@@ -4995,457 +4820,161 @@ impl App {
         };
         match modal {
             Modal::Help => {
-                let popup = centered_rect(
-                    area.width.saturating_sub(4).min(92),
-                    area.height.saturating_sub(2).min(38),
-                    area,
-                );
+                let lines = self.help_lines();
+                let height = (lines.len() as u16 + 2)
+                    .min(area.height.saturating_sub(2))
+                    .max(8);
+                let popup = centered_rect(area.width.saturating_sub(4).min(76), height, area);
                 f.render_widget(Clear, popup);
-                let block = panel_str("Help — press Esc / Enter to close", ACCENT);
-                let mut lines: Vec<Line> = Vec::new();
-                let section = |lines: &mut Vec<Line>, title: &str| {
-                    lines.push(Line::from(vec![
-                        Span::raw(" "),
-                        Span::styled(format!("▸ {title}"), bold_style(ACCENT)),
-                    ]));
-                };
-                let item = |lines: &mut Vec<Line>, key: &'static str, desc: &'static str| {
-                    lines.push(Line::from(vec![
-                        Span::raw("   "),
-                        key_chip(key),
-                        Span::raw(" "),
-                        Span::styled(desc, Style::default().fg(TEXT)),
-                    ]));
-                };
-                section(&mut lines, "Navigation");
-                item(&mut lines, "1 / 2 / 3", "switch Matches / Search / Deck");
-                item(&mut lines, "Tab", "next screen / switch Search pane");
-                item(&mut lines, "Up/Down j/k", "move selection");
-                item(&mut lines, "PgUp/PgDn", "page (Home/End jump)");
-                item(&mut lines, "Enter", "open selected deck / edit field");
-                item(
-                    &mut lines,
-                    "Esc/Backspace",
-                    "back to previous screen / close modal",
-                );
-                item(&mut lines, "q q", "quit TUI (daemon keeps running)");
-                item(&mut lines, "Ctrl+C", "quit TUI (daemon keeps running)");
-                lines.push(Line::from(""));
-                section(&mut lines, "Matches");
-                item(&mut lines, "/", "quick filter (name/id/format, no rescan)");
-                item(&mut lines, "f", "filter by deck format (multi-select dropdown)");
-                item(
-                    &mut lines,
-                    "m/z/n/c",
-                    "min %, min size, name, required cards (rescan)",
-                );
-                item(&mut lines, "a", "toggle Arena check (rescan)");
-                item(&mut lines, "e", "show/hide decks with Arena errors");
-                item(
-                    &mut lines,
-                    "s / S / g",
-                    "sort field / reverse / group filter",
-                );
-                item(&mut lines, "r / x", "rescan / cancel scan");
-                item(&mut lines, "o / y", "open deck URL / copy URL (OSC 52)");
-                lines.push(Line::from(""));
-                section(&mut lines, "Deck");
-                item(&mut lines, "j/k PgUp/PgDn", "scroll cards");
-                item(&mut lines, "Enter", "open selected card info link");
-                item(&mut lines, "w", "load Arena wildcards for missing cards");
-                item(
-                    &mut lines,
-                    "f",
-                    "cycle Arena check format (default Standard)",
-                );
-                item(
-                    &mut lines,
-                    "a",
-                    "check Arena legality (not in arena / banned)",
-                );
-                item(
-                    &mut lines,
-                    "m",
-                    "scan Matches for decks containing selected card",
-                );
-                item(
-                    &mut lines,
-                    "e",
-                    "export MTGA decklist to mtga-deck-<id>.txt",
-                );
-                lines.push(Line::from(""));
-                section(&mut lines, "Search");
-                item(
-                    &mut lines,
-                    "Tab",
-                    "switch focus between filters and found decks",
-                );
-                item(
-                    &mut lines,
-                    "Enter",
-                    "edit filter / toggle option / open selected deck",
-                );
-                item(&mut lines, "f", "open multi-select formats dropdown");
-                item(
-                    &mut lines,
-                    "Enter / s",
-                    "in card picker: choose suggestion / skip card filter",
-                );
-                item(&mut lines, "a", "cycle manual / collection-auto / random mode");
-                item(&mut lines, "c", "in auto mode: switch source collection / clipboard");
-                item(&mut lines, "s / x", "start search / cancel search");
-                item(&mut lines, "random mode", "Moxfield, formats; 5 random pages, download, repeat until x");
-                item(&mut lines, "R", "reset saved collection search state");
-
-                item(
-                    &mut lines,
-                    "PgUp / PgDn",
-                    "page through found decks (Home/End jump)",
-                );
-                lines.push(Line::from(""));
-                section(&mut lines, "Heavy data");
-                lines.push(Line::from(Span::styled(
-                    "   Scans run in background (daemon or embedded worker), stream",
-                    dim_style(),
-                )));
-                lines.push(Line::from(Span::styled(
-                    "   results live and can be cancelled. Scans start only on demand",
-                    dim_style(),
-                )));
-                lines.push(Line::from(Span::styled(
-                    "   (set a Matches filter or press r), never automatically at launch.",
-                    dim_style(),
-                )));
-                f.render_widget(
-                    Paragraph::new(lines)
-                        .block(block)
-                        .wrap(Wrap { trim: false }),
-                    popup,
-                );
+                let block = panel_str("Help — Esc / Enter / ? to close", FOCUS);
+                f.render_widget(Paragraph::new(lines).block(block), popup);
             }
             Modal::Input { title, value, .. } => {
-                let popup = centered_rect(area.width.saturating_sub(4).min(76), 6, area);
+                let popup = centered_rect(area.width.saturating_sub(4).min(76), 5, area);
                 f.render_widget(Clear, popup);
-                let block = panel_str(title, ACCENT);
-                let content = vec![
-                    Line::from(vec![
-                        Span::styled(" > ", bold_style(ACCENT)),
+                let block = panel_str(title, FOCUS);
+                let inner = block.inner(popup);
+                f.render_widget(block, popup);
+                if inner.height >= 1 {
+                    let line = Line::from(vec![
+                        Span::styled(" > ", bold_style(FOCUS)),
                         Span::styled(
                             value.clone(),
                             Style::default()
                                 .fg(Color::White)
                                 .add_modifier(Modifier::BOLD),
                         ),
-                        Span::styled("_", bold_style(ACCENT)),
-                    ]),
-                    Line::from(key_hints_line(&[
-                        ("Enter", "apply"),
-                        ("Esc", "cancel"),
-                        ("Ctrl+U", "clear"),
-                    ])),
-                ];
-                let p = Paragraph::new(content).block(block);
-                f.render_widget(p, popup);
+                        Span::styled("_", bold_style(FOCUS)),
+                    ]);
+                    f.render_widget(Paragraph::new(line), inner);
+                }
             }
-            Modal::CardPick {
-                query,
-                candidates,
+            Modal::Choice {
+                title,
+                subtitle,
+                options,
                 selected,
                 target,
-                note,
                 error,
             } => {
-                let is_search = matches!(target, CardPickTarget::SearchCard);
-                let total_rows = candidates.len() + usize::from(is_search);
-                let height = (total_rows as u16 + 7)
+                let is_search = matches!(target, ChoiceTarget::SearchCard { .. });
+                let total_rows = options.len() + usize::from(is_search);
+                let height = (total_rows as u16 + 4)
                     .min(area.height.saturating_sub(2))
-                    .max(7);
+                    .max(5);
                 let popup = centered_rect(area.width.saturating_sub(4).min(84), height, area);
                 f.render_widget(Clear, popup);
-                let mut title_spans = vec![title_span("Card Selection")];
+                let mut title_spans = vec![title_span(title.clone())];
                 title_spans.push(if *error {
-                    chip(" LOOKUP FAILED ", ERR, ERR_BG)
-                } else if candidates.is_empty() {
-                    chip(" NOT FOUND ", WARN, WARN_BG)
+                    chip(" ERROR ", Color::Black, ERR)
+                } else if options.is_empty() {
+                    chip(" NOT FOUND ", Color::Black, WARN)
                 } else {
-                    chip(" NO EXACT MATCH ", WARN, WARN_BG)
+                    chip(" SELECT ", Color::Black, FOCUS)
                 });
                 if is_search {
                     title_spans.push(source_span(Some(self.search.source.label())));
                 }
-                let block = panel(Line::from(title_spans), ACCENT);
-                let inner = block.inner(popup);
-                f.render_widget(block, popup);
-                let headline = if *error {
-                    "  Lookup failed for "
-                } else if candidates.is_empty() {
-                    "  No card found for "
-                } else {
-                    "  No exact match for "
-                };
-                let mut lines: Vec<Line<'static>> = vec![
-                    Line::from(vec![
-                        Span::styled(headline, dim_style()),
-                        Span::styled(format!("\"{query}\""), bold_style(WARN)),
-                    ]),
-                    Line::from(Span::styled(
-                        if note.is_empty() {
-                            "  Choose a similar card:".to_string()
-                        } else {
-                            format!("  {note}")
-                        },
-                        if *error {
-                            Style::default().fg(ERR)
-                        } else {
-                            dim_style()
-                        },
-                    )),
-                ];
-                for (i, candidate) in candidates.iter().enumerate() {
-                    let is_selected = i == *selected;
-                    let marker = if is_selected {
-                        Span::styled(" ▸ ", bold_style(ACCENT))
-                    } else {
-                        Span::raw("   ")
-                    };
-                    let style = if is_selected {
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        text_style()
-                    };
-                    let line = Line::from(vec![marker, Span::styled(candidate.clone(), style)]);
-                    lines.push(if is_selected {
-                        line.style(Style::default().bg(SELECT_BG))
-                    } else {
-                        line
-                    });
-                }
-                if is_search {
-                    let is_selected = *selected == candidates.len();
-                    let marker = if is_selected {
-                        Span::styled(" ▸ ", bold_style(ACCENT))
-                    } else {
-                        Span::raw("   ")
-                    };
-                    let style = if is_selected {
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        bold_style(WARN)
-                    };
-                    let line = Line::from(vec![
-                        marker,
-                        Span::styled("Skip card filter (search all cards)", style),
-                    ]);
-                    lines.push(if is_selected {
-                        line.style(Style::default().bg(SELECT_BG))
-                    } else {
-                        line
-                    });
-                }
-                if inner.height as usize > lines.len() {
-                    if is_search {
-                        lines.push(key_hints_line(&[
-                            ("Enter", "select"),
-                            ("s", "skip"),
-                            ("Esc", "edit"),
-                            ("j/k", "move"),
-                        ]));
-                    } else {
-                        lines.push(key_hints_line(&[
-                            ("Enter", "select"),
-                            ("Esc", "cancel"),
-                            ("j/k", "move"),
-                        ]));
-                    }
-                }
-                f.render_widget(Paragraph::new(lines), inner);
-            }
-            Modal::Notice { message, deadline } => {
-                let remaining = deadline.saturating_duration_since(Instant::now()).as_secs();
-                let popup = centered_rect(area.width.saturating_sub(4).min(60), 7, area);
-                f.render_widget(Clear, popup);
-                let block = panel_str("Notice", ACCENT);
-                let inner = block.inner(popup);
-                f.render_widget(block, popup);
-                if inner.height >= 2 {
-                    let mut lines = Vec::new();
-                    lines.push(Line::from(Span::styled(message.clone(), text_style())));
-                    lines.push(Line::from(Span::styled(
-                        format!("Closing in {}s...", remaining.max(1)),
-                        dim_style(),
-                    )));
-                    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
-                }
-            }
-            Modal::ArenaFormatPick { options, cursor } => {
-                let popup = centered_rect(
-                    area.width.saturating_sub(4).min(58),
-                    (options.len() as u16 + 6)
-                        .min(area.height.saturating_sub(2))
-                        .max(7),
-                    area,
-                );
-                f.render_widget(Clear, popup);
-                let block = panel_str("Arena Format", ACCENT);
+                let block = panel(Line::from(title_spans), FOCUS);
                 let inner = block.inner(popup);
                 f.render_widget(block, popup);
                 if inner.height < 2 || inner.width < 10 {
                     return;
                 }
-                let mut lines: Vec<Line<'static>> = Vec::new();
-                lines.push(Line::from(vec![
-                    Span::styled(" Comparing deck towards format: ", dim_style()),
-                    Span::styled(self.arena_format.to_string(), bold_style(ACCENT)),
-                    Span::styled("  (press f to change)", dim_style()),
-                ]));
-                let list_rows = inner.height.saturating_sub(2) as usize;
+                let list_rows = inner.height.saturating_sub(1) as usize;
+                let max_cursor = if is_search {
+                    options.len()
+                } else {
+                    options.len().saturating_sub(1)
+                };
+                let cursor = (*selected).min(max_cursor);
                 let mut offset = 0usize;
-                if *cursor >= list_rows {
+                if list_rows > 0 && cursor >= list_rows {
                     offset = cursor + 1 - list_rows;
                 }
-                let end = (offset + list_rows).min(options.len());
+                let mut lines: Vec<Line<'static>> = Vec::new();
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        " {}",
+                        truncate_chars(subtitle, inner.width.saturating_sub(2) as usize)
+                    ),
+                    if *error {
+                        Style::default().fg(ERR)
+                    } else {
+                        dim_style()
+                    },
+                )));
+                let end = (offset + list_rows).min(total_rows);
                 for idx in offset..end {
-                    let fmt = options[idx];
-                    let is_cursor = idx == *cursor;
-                    let marker = if is_cursor {
-                        Span::styled(" ▸ ", bold_style(ACCENT))
+                    let is_selected = idx == cursor;
+                    let marker = if is_selected {
+                        Span::styled(" ▸ ", bold_style(FOCUS))
                     } else {
                         Span::raw("   ")
                     };
-                    let label = Span::styled(
-                        fmt.to_string(),
-                        if is_cursor {
-                            Style::default()
-                                .fg(Color::White)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            text_style()
-                        },
-                    );
-                    let line = Line::from(vec![marker, label]);
-                    lines.push(if is_cursor {
+                    let label = if idx < options.len() {
+                        options[idx].clone()
+                    } else {
+                        "Skip card filter (search all cards)".to_string()
+                    };
+                    let style = if is_selected {
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD)
+                    } else if idx >= options.len() {
+                        bold_style(WARN)
+                    } else {
+                        text_style()
+                    };
+                    let line = Line::from(vec![marker, Span::styled(label, style)]);
+                    lines.push(if is_selected {
                         line.style(Style::default().bg(SELECT_BG))
                     } else {
                         line
                     });
                 }
-                lines.push(key_hints_line(&[("Enter", "apply"), ("Esc", "cancel")]));
                 f.render_widget(Paragraph::new(lines), inner);
             }
-            Modal::StringPick {
+            Modal::MultiPick {
                 title,
                 options,
                 selected,
                 cursor,
+                apply,
             } => {
-                let popup = centered_rect(
-                    area.width.saturating_sub(4).min(60),
-                    (options.len() as u16 + 7)
-                        .min(area.height.saturating_sub(2))
-                        .max(7),
-                    area,
-                );
-                f.render_widget(Clear, popup);
-                let block = panel_str(title, ACCENT);
-                let inner = block.inner(popup);
-                f.render_widget(block, popup);
-                if inner.height < 2 || inner.width < 10 {
-                    return;
-                }
-                let list_rows = inner.height.saturating_sub(2) as usize;
-                let mut offset = 0usize;
-                if *cursor >= list_rows {
-                    offset = cursor + 1 - list_rows;
-                }
-                let mut lines: Vec<Line<'static>> = Vec::new();
-                lines.push(Line::from(vec![
-                    Span::styled(" Selected: ", dim_style()),
-                    Span::styled(format!("{}", selected.len()), bold_style(ACCENT)),
-                    Span::styled("  (multi-select, empty = all)", dim_style()),
-                ]));
-                let end = (offset + list_rows).min(options.len());
-                for idx in offset..end {
-                    let option = &options[idx];
-                    let is_cursor = idx == *cursor;
-                    let is_checked = selected.iter().any(|s| s == option);
-                    let marker = if is_cursor {
-                        Span::styled(" ▸ ", bold_style(ACCENT))
-                    } else {
-                        Span::raw("   ")
-                    };
-                    let check = if is_checked {
-                        Span::styled("[x] ", bold_style(OK))
-                    } else {
-                        Span::styled("[ ] ", dim_style())
-                    };
-                    let label_span = Span::styled(
-                        option.clone(),
-                        if is_cursor {
-                            Style::default().fg(Color::White).add_modifier(Modifier::BOLD)
-                        } else if is_checked {
-                            text_style()
-                        } else {
-                            dim_style()
-                        },
-                    );
-                    let line = Line::from(vec![marker, check, label_span]);
-                    lines.push(if is_cursor {
-                        line.style(Style::default().bg(SELECT_BG))
-                    } else {
-                        line
-                    });
-                }
-                lines.push(key_hints_line(&[
-                    ("Space", "toggle"),
-                    ("Enter", "apply"),
-                    ("a", "all"),
-                    ("c", "clear"),
-                    ("Esc", "cancel"),
-                ]));
-                f.render_widget(Paragraph::new(lines), inner);
-            }
-            Modal::FormatPick {
-                options,
-                selected,
-                cursor,
-            } => {
-                let height = (options.len() as u16 + 6)
+                let height = (options.len() as u16 + 5)
                     .min(area.height.saturating_sub(2))
-                    .max(8);
-                let popup = centered_rect(area.width.saturating_sub(4).min(58), height, area);
+                    .max(7);
+                let popup = centered_rect(area.width.saturating_sub(4).min(64), height, area);
                 f.render_widget(Clear, popup);
-                let title = Line::from(vec![
-                    title_span("Formats"),
-                    source_span(Some(self.search.source.label())),
-                ]);
-                let block = panel(title, ACCENT);
+                let mut title_spans = vec![title_span(title.clone())];
+                if matches!(apply, PickApply::SearchFormats) {
+                    title_spans.push(source_span(Some(self.search.source.label())));
+                }
+                let block = panel(Line::from(title_spans), FOCUS);
                 let inner = block.inner(popup);
                 f.render_widget(block, popup);
                 if inner.height < 2 || inner.width < 10 {
                     return;
                 }
-                let list_rows = inner.height.saturating_sub(2) as usize;
+                let list_rows = inner.height.saturating_sub(1) as usize;
                 let mut offset = 0usize;
-                if *cursor >= list_rows {
+                if list_rows > 0 && *cursor >= list_rows {
                     offset = cursor + 1 - list_rows;
                 }
                 let mut lines: Vec<Line<'static>> = Vec::new();
                 lines.push(Line::from(vec![
                     Span::styled(" Selected: ", dim_style()),
-                    Span::styled(format!("{}", selected.len()), bold_style(ACCENT)),
-                    Span::styled("  (multi-select, empty = all)", dim_style()),
+                    Span::styled(format!("{}", selected.len()), bold_style(FOCUS)),
+                    Span::styled("  (empty = all)", dim_style()),
                 ]));
                 let end = (offset + list_rows).min(options.len());
                 for idx in offset..end {
-                    let (key, label) = options[idx];
+                    let (key, label) = &options[idx];
                     let is_cursor = idx == *cursor;
                     let is_checked = selected.iter().any(|s| s == key);
                     let marker = if is_cursor {
-                        Span::styled(" ▸ ", bold_style(ACCENT))
+                        Span::styled(" ▸ ", bold_style(FOCUS))
                     } else {
                         Span::raw("   ")
                     };
@@ -5455,7 +4984,7 @@ impl App {
                         Span::styled("[ ] ", dim_style())
                     };
                     let label_span = Span::styled(
-                        label.to_string(),
+                        label.clone(),
                         if is_cursor {
                             Style::default()
                                 .fg(Color::White)
@@ -5473,16 +5002,79 @@ impl App {
                         line
                     });
                 }
-                lines.push(key_hints_line(&[
-                    ("Space", "toggle"),
-                    ("Enter", "apply"),
-                    ("a", "all"),
-                    ("c", "clear"),
-                    ("Esc", "cancel"),
-                ]));
                 f.render_widget(Paragraph::new(lines), inner);
             }
         }
+    }
+
+    fn help_lines(&self) -> Vec<Line<'static>> {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let section = |lines: &mut Vec<Line<'static>>, title: &str| {
+            lines.push(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(format!("▸ {title}"), bold_style(FOCUS)),
+            ]));
+        };
+        let item = |lines: &mut Vec<Line<'static>>, key: &str, desc: &str| {
+            lines.push(Line::from(vec![
+                Span::raw("   "),
+                key_chip(key),
+                Span::raw(" "),
+                Span::styled(desc.to_string(), Style::default().fg(TEXT)),
+            ]));
+        };
+
+        section(&mut lines, "Navigation");
+        item(&mut lines, "1/2/3", "Matches / Search / Deck");
+        item(&mut lines, "Tab / Esc", "focus pane / back or close");
+        item(&mut lines, "←→↑↓", "move · PgUp/PgDn page");
+        item(&mut lines, "? / q q", "help / quit (Ctrl+C also quits)");
+
+        let screen_title = match self.screen {
+            Screen::Matches => {
+                if self.matches_form_focused {
+                    "Matches — Filters"
+                } else {
+                    "Matches — Results"
+                }
+            }
+            Screen::Deck => "Deck",
+            Screen::Search => match self.search.mode {
+                SearchMode::Manual => "Search — Manual",
+                SearchMode::Collection => "Search — Collection",
+                SearchMode::Random => "Search — Random",
+            },
+        };
+        section(&mut lines, screen_title);
+        for action in self.screen_actions() {
+            item(&mut lines, action.key, action.desc);
+        }
+        if let Some(note) = self.context_note() {
+            lines.push(Line::from(vec![
+                Span::raw("   "),
+                Span::styled(truncate_chars(note, 68), dim_style()),
+            ]));
+        }
+
+        section(&mut lines, "Context");
+        let path_w = 62usize;
+        lines.push(Line::from(vec![
+            Span::raw("   "),
+            key_chip("DB"),
+            Span::raw(" "),
+            Span::styled(truncate_middle(&self.db_path, path_w), dim_style()),
+        ]));
+        let col_label = match &self.collection {
+            Some(c) => format!("{} ({} cards)", self.collection_path, c.total_cards),
+            None => format!("{} (not loaded)", self.collection_path),
+        };
+        lines.push(Line::from(vec![
+            Span::raw("   "),
+            key_chip("Col"),
+            Span::raw(" "),
+            Span::styled(truncate_middle(&col_label, path_w), dim_style()),
+        ]));
+        lines
     }
 }
 
@@ -5499,24 +5091,24 @@ fn missing_rarity_requests(detail: &DeckOwnership) -> Vec<(String, String, Strin
         .collect()
 }
 
-fn wildcard_line(detail: &DeckOwnership, pending: bool, error: Option<&str>) -> Line<'static> {
+fn wildcard_spans(
+    detail: &DeckOwnership,
+    pending: bool,
+    error: Option<&str>,
+) -> Vec<Span<'static>> {
     let needs = detail.wildcard_needs();
-    let mut spans = vec![Span::styled("Arena wildcards needed ", dim_style())];
+    let mut spans = vec![Span::styled("WC ", dim_style())];
     for (label, count, color) in [
-        ("Common", needs.common, RARITY_COMMON),
-        ("Uncommon", needs.uncommon, RARITY_UNCOMMON),
-        ("Rare", needs.rare, RARITY_RARE),
-        ("Mythic", needs.mythic, RARITY_MYTHIC),
+        ("C", needs.common, RARITY_COMMON),
+        ("U", needs.uncommon, RARITY_UNCOMMON),
+        ("R", needs.rare, RARITY_RARE),
+        ("M", needs.mythic, RARITY_MYTHIC),
     ] {
         spans.push(chip(
             format!(" {label} {count} "),
-            if count > 0 { color } else { DIM },
+            if count > 0 { color } else { MUTED },
             BADGE_BG,
         ));
-        spans.push(Span::raw(" "));
-    }
-    if needs.unknown > 0 {
-        spans.push(chip(format!(" Unknown {} ", needs.unknown), WARN, WARN_BG));
         spans.push(Span::raw(" "));
     }
     spans.push(Span::styled("total ", dim_style()));
@@ -5525,19 +5117,20 @@ fn wildcard_line(detail: &DeckOwnership, pending: bool, error: Option<&str>) -> 
         bold_style(if needs.total() == 0 { OK } else { TEXT }),
     ));
     if needs.unknown > 0 && !pending {
-        spans.push(Span::styled("  press w", dim_style()));
+        spans.push(Span::raw(" "));
+        spans.push(chip(format!(" ? {} ", needs.unknown), WARN, WARN_BG));
     }
     if pending {
-        spans.push(Span::styled("  checking rarities...", bold_style(WARN)));
+        spans.push(Span::styled("  checking...", bold_style(WARN)));
     } else if let Some(err) = error {
         if needs.unknown > 0 {
             spans.push(Span::styled(
-                format!("  lookup failed: {err}"),
+                format!("  failed: {}", truncate_chars(err, 18)),
                 Style::default().fg(ERR),
             ));
         }
     }
-    Line::from(spans)
+    spans
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -5716,10 +5309,8 @@ fn arena_summary_line(
     format: ArenaFormat,
 ) -> Line<'static> {
     let mut spans = vec![
-        Span::styled("Arena legality ", dim_style()),
-        chip(format!(" {} ", format), ACCENT, CHIP_BG),
-        Span::raw(" "),
-        Span::styled("(f to change)", dim_style()),
+        Span::styled("Arena ", dim_style()),
+        chip(format!(" {format} "), FOCUS, SURFACE),
         Span::raw(" "),
     ];
     if pending {
@@ -5751,20 +5342,18 @@ fn arena_summary_line(
         }
     } else if let Some(err) = error {
         spans.push(Span::styled(
-            format!("failed: {err}"),
+            format!("failed: {}", truncate_chars(err, 40)),
             Style::default().fg(ERR),
         ));
     } else {
-        spans.push(Span::styled(
-            "press a to check: not in arena / banned",
-            dim_style(),
-        ));
+        spans.push(Span::styled("not checked", dim_style()));
     }
     Line::from(spans)
 }
 
 fn parse_clipboard_deck(text: &str, _db: Option<&Db>) -> Result<Vec<String>, String> {
-    let deck = crate::arena_text::parse(text).map_err(|e| format!("Invalid clipboard deck: {e}"))?;
+    let deck =
+        crate::arena_text::parse(text).map_err(|e| format!("Invalid clipboard deck: {e}"))?;
     let mut seen = HashSet::new();
     let mut cards = Vec::new();
     for entry in deck.main.into_iter().chain(deck.sideboard) {
@@ -5802,10 +5391,7 @@ fn read_clipboard_text() -> Result<String, String> {
         &["powershell", "-NoProfile", "-Command", "Get-Clipboard"],
     ];
     for cmd in commands {
-        if let Ok(output) = std::process::Command::new(cmd[0])
-            .args(&cmd[1..])
-            .output()
-        {
+        if let Ok(output) = std::process::Command::new(cmd[0]).args(&cmd[1..]).output() {
             if output.status.success() {
                 let text = String::from_utf8_lossy(&output.stdout).to_string();
                 if !text.trim().is_empty() {
@@ -5818,13 +5404,24 @@ fn read_clipboard_text() -> Result<String, String> {
 }
 
 pub fn run(db_path: String, collection_path: Option<String>) -> Result<(), String> {
-    let (daemon_client, daemon_label, daemon_status, initial_snapshot) = match daemon::ensure_daemon() {
-        Ok(mut client) => {
-            let snapshot = client.get_state().ok();
-            (Some(client), "daemon", "Daemon ready.".to_string(), snapshot)
-        }
-        Err(e) => (None, "embedded", format!("Daemon unavailable ({e}); using embedded worker."), None),
-    };
+    let (daemon_client, daemon_label, daemon_status, initial_snapshot) =
+        match daemon::ensure_daemon() {
+            Ok(mut client) => {
+                let snapshot = client.get_state().ok();
+                (
+                    Some(client),
+                    "daemon",
+                    "Daemon ready.".to_string(),
+                    snapshot,
+                )
+            }
+            Err(e) => (
+                None,
+                "embedded",
+                format!("Daemon unavailable ({e}); using embedded worker."),
+                None,
+            ),
+        };
 
     let resolved_collection = collection_path
         .or_else(load_saved_collection_path)
@@ -5887,10 +5484,15 @@ pub fn run(db_path: String, collection_path: Option<String>) -> Result<(), Strin
 
     let result = app.run_loop(&mut terminal);
 
-    if app.search.mode == SearchMode::Collection && app.search.auto_source == AutoSource::Collection {
+    if app.search.mode == SearchMode::Collection && app.search.auto_source == AutoSource::Collection
+    {
         save_collection_search_saved_state(
             &app.collection_path,
-            &app.search.auto_completed.iter().cloned().collect::<Vec<_>>(),
+            &app.search
+                .auto_completed
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
             app.search.source.label(),
             &app.search.formats,
         );
@@ -5905,7 +5507,6 @@ pub fn run(db_path: String, collection_path: Option<String>) -> Result<(), Strin
     result.map_err(|e| e.to_string())
 }
 
-
 fn bold_style(color: Color) -> Style {
     Style::default().fg(color).add_modifier(Modifier::BOLD)
 }
@@ -5915,16 +5516,16 @@ fn text_style() -> Style {
 }
 
 fn dim_style() -> Style {
-    Style::default().fg(DIM)
+    Style::default().fg(MUTED)
 }
 
 fn title_span(text: impl Into<String>) -> Span<'static> {
-    Span::styled(format!(" {} ", text.into()), bold_style(ACCENT))
+    Span::styled(format!(" {} ", text.into()), bold_style(FOCUS))
 }
 
 fn table_header(labels: &[&'static str]) -> Row<'static> {
     Row::new(labels.iter().map(|s| Cell::from(*s)).collect::<Vec<_>>())
-        .style(bold_style(ACCENT).bg(BADGE_BG))
+        .style(bold_style(FOCUS).bg(BADGE_BG))
 }
 
 fn row_style(selected: bool, idx: usize) -> Style {
@@ -5957,9 +5558,9 @@ fn chip(text: impl Into<String>, fg: Color, bg: Color) -> Span<'static> {
 
 fn tab_chip(label: &str, active: bool) -> Span<'static> {
     if active {
-        chip(format!(" {label} "), Color::Black, ACCENT)
+        chip(format!(" {label} "), Color::Black, FOCUS)
     } else {
-        chip(format!(" {label} "), DIM, CHIP_BG)
+        chip(format!(" {label} "), MUTED, SURFACE)
     }
 }
 
@@ -5990,8 +5591,8 @@ fn source_span(source: Option<&str>) -> Span<'static> {
     let (label, color) = match source {
         Some("Moxfield") => (" Mox ", MOX_COLOR),
         Some("Arch") | Some("Archidekt") => (" Arch ", ARCH_COLOR),
-        Some(other) => (other, DIM),
-        None => (" ? ", DIM),
+        Some(other) => (other, MUTED),
+        None => (" ? ", MUTED),
     };
     chip(label.to_string(), color, BADGE_BG)
 }
@@ -6011,7 +5612,303 @@ fn arena_badges(historic: bool, timeless: bool, brawl: bool) -> Vec<Span<'static
 }
 
 fn key_chip(key: &str) -> Span<'static> {
-    chip(format!(" {key} "), ACCENT, CHIP_BG)
+    chip(format!(" {key} "), FOCUS, SURFACE)
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    if max == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = chars[..max - 1].iter().collect();
+    out.push('…');
+    out
+}
+
+fn truncate_middle(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max {
+        return text.to_string();
+    }
+    if max <= 3 {
+        return truncate_chars(text, max);
+    }
+    let keep_left = (max - 1) / 2;
+    let keep_right = max - 1 - keep_left;
+    let mut out: String = chars[..keep_left].iter().collect();
+    out.push('…');
+    out.extend(chars[chars.len() - keep_right..].iter());
+    out
+}
+
+struct FormField {
+    key: &'static str,
+    label: &'static str,
+    value: String,
+    color: Color,
+}
+
+impl FormField {
+    fn new(key: &'static str, label: &'static str, value: String, color: Color) -> Self {
+        Self {
+            key,
+            label,
+            value: truncate_chars(&value, FORM_VALUE_MAX),
+            color,
+        }
+    }
+
+    fn token_width(&self) -> usize {
+        let mut width = 1; // focus marker slot
+        if !self.key.is_empty() {
+            width += self.key.chars().count() + 1;
+        }
+        width += self.label.chars().count();
+        if !self.value.is_empty() {
+            width += 1 + self.value.chars().count();
+        }
+        width
+    }
+}
+
+fn form_token_spans(field: &FormField, selected: bool) -> Vec<Span<'static>> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    spans.push(Span::styled(
+        if selected { "▸" } else { " " },
+        if selected {
+            bold_style(FOCUS)
+        } else {
+            Style::default()
+        },
+    ));
+    if !field.key.is_empty() {
+        spans.push(Span::styled(field.key, bold_style(FOCUS)));
+        spans.push(Span::raw(" "));
+    }
+    spans.push(Span::styled(
+        field.label,
+        if selected {
+            Style::default().fg(TEXT)
+        } else {
+            dim_style()
+        },
+    ));
+    if !field.value.is_empty() {
+        spans.push(Span::raw(" "));
+        let value_style = if selected {
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(field.color)
+        };
+        spans.push(Span::styled(field.value.clone(), value_style));
+    }
+    if selected {
+        for span in &mut spans {
+            span.style.bg = Some(SELECT_BG);
+        }
+    }
+    spans
+}
+
+fn form_lines(
+    fields: &[FormField],
+    layout: &FormLayout,
+    focus: usize,
+    focused: bool,
+    max_rows: usize,
+) -> Vec<Line<'static>> {
+    let mut lines = Vec::with_capacity(layout.rows.len().min(max_rows));
+    for row in layout.rows.iter().take(max_rows) {
+        let mut spans: Vec<Span<'static>> = Vec::new();
+        for (slot, &idx) in row.iter().enumerate() {
+            if slot > 0 {
+                spans.push(Span::raw(" "));
+            }
+            if let Some(field) = fields.get(idx) {
+                spans.extend(form_token_spans(field, focused && focus == idx));
+            }
+        }
+        lines.push(Line::from(spans));
+    }
+    lines
+}
+
+fn search_source_color(source: SearchSource) -> Color {
+    match source {
+        SearchSource::Archidekt => ARCH_COLOR,
+        SearchSource::Moxfield => MOX_COLOR,
+    }
+}
+
+fn search_source_short(source: SearchSource) -> &'static str {
+    match source {
+        SearchSource::Archidekt => "Arch",
+        SearchSource::Moxfield => "Mox",
+    }
+}
+
+fn search_formats_value(search: &SearchState) -> String {
+    if search.formats.is_empty() {
+        "all".into()
+    } else {
+        search.formats_display()
+    }
+}
+
+fn search_formats_color(search: &SearchState) -> Color {
+    if search.formats.is_empty() {
+        MUTED
+    } else {
+        TEXT
+    }
+}
+
+fn search_mode_color(mode: SearchMode) -> Color {
+    match mode {
+        SearchMode::Manual => INFO,
+        SearchMode::Collection => OK,
+        SearchMode::Random => ACCENT2,
+    }
+}
+
+fn search_force_value(search: &SearchState) -> String {
+    if search.force {
+        "yes".into()
+    } else {
+        "no".into()
+    }
+}
+
+fn search_force_color(search: &SearchState) -> Color {
+    if search.force { OK } else { MUTED }
+}
+
+fn manual_search_fields(search: &SearchState) -> Vec<FormField> {
+    vec![
+        FormField::new(
+            "S",
+            "source",
+            search_source_short(search.source).to_string(),
+            search_source_color(search.source),
+        ),
+        FormField::new(
+            "f",
+            "formats",
+            search_formats_value(search),
+            search_formats_color(search),
+        ),
+        FormField::new(
+            "c",
+            "card",
+            if search.card_lookup_pending && search.card_name.is_empty() {
+                "checking...".into()
+            } else if search.card_name.is_empty() {
+                "any".into()
+            } else {
+                search.card_name.clone()
+            },
+            if search.card_lookup_pending {
+                WARN
+            } else if search.card_name.is_empty() {
+                MUTED
+            } else {
+                TEXT
+            },
+        ),
+        FormField::new(
+            "d",
+            "deck",
+            if search.deck_name.is_empty() {
+                "any".into()
+            } else {
+                search.deck_name.clone()
+            },
+            if search.deck_name.is_empty() {
+                MUTED
+            } else {
+                TEXT
+            },
+        ),
+        FormField::new("L", "limit", search.limit.clone(), TEXT),
+        FormField::new(
+            "F",
+            "force",
+            search_force_value(search),
+            search_force_color(search),
+        ),
+    ]
+}
+
+fn search_summary_fields(search: &SearchState) -> Vec<FormField> {
+    vec![
+        FormField::new(
+            "",
+            "source",
+            search_source_short(search.source).to_string(),
+            search_source_color(search.source),
+        ),
+        FormField::new(
+            "f",
+            "formats",
+            search_formats_value(search),
+            search_formats_color(search),
+        ),
+        FormField::new(
+            "F",
+            "force",
+            search_force_value(search),
+            search_force_color(search),
+        ),
+    ]
+}
+
+fn collection_summary_fields(search: &SearchState) -> Vec<FormField> {
+    let mut fields = search_summary_fields(search);
+    fields.push(FormField::new(
+        "c",
+        "input",
+        match search.auto_source {
+            AutoSource::Collection => "Collection".into(),
+            AutoSource::Clipboard => "Clipboard".into(),
+        },
+        ACCENT2,
+    ));
+    fields
+}
+
+fn deck_action_fields(format: ArenaFormat) -> Vec<FormField> {
+    vec![
+        FormField::new("w", "wildcards", String::new(), MUTED),
+        FormField::new("a", "arena", String::new(), MUTED),
+        FormField::new("f", "format", format.to_string(), INFO),
+        FormField::new("e", "export", String::new(), MUTED),
+        FormField::new("o", "open", String::new(), MUTED),
+        FormField::new("y", "copy", String::new(), MUTED),
+    ]
+}
+
+fn draw_table(
+    f: &mut Frame,
+    area: Rect,
+    header: Row<'static>,
+    rows: Vec<Row<'static>>,
+    widths: &[Constraint],
+) {
+    let table = Table::new(rows, widths.iter().copied())
+        .header(header)
+        .column_spacing(1);
+    f.render_widget(table, area);
 }
 
 fn key_hints_line(items: &[(&str, &str)]) -> Line<'static> {
@@ -6021,7 +5918,7 @@ fn key_hints_line(items: &[(&str, &str)]) -> Line<'static> {
             spans.push(Span::raw(" "));
         }
         spans.push(key_chip(key));
-        spans.push(Span::styled(format!(" {desc}"), Style::default().fg(DIM)));
+        spans.push(Span::styled(format!(" {desc}"), Style::default().fg(MUTED)));
     }
     Line::from(spans)
 }
@@ -6270,3 +6167,187 @@ fn copy_osc52(text: &str) {
     let _ = out.flush();
 }
 
+#[cfg(test)]
+mod tui_layout_tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn make_app() -> App {
+        let (tx, rx) = mpsc::channel();
+        App::new(
+            "/tmp/mtga-tools-ui-test.db".into(),
+            "/tmp/mtga-tools-ui-test-collection.json".into(),
+            None,
+            "embedded",
+            tx,
+            rx,
+        )
+    }
+
+    fn render_text(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let lines: Vec<String> = (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect();
+        lines
+    }
+
+    #[test]
+    fn draws_all_screens_at_target_and_narrow_sizes() {
+        for (width, height) in [(80, 24), (70, 20), (120, 30)] {
+            let mut app = make_app();
+            let text = render_text(&mut app, width, height);
+            assert!(text.len() == height as usize);
+            assert!(text.join("\n").contains("MTGA TOOLS"));
+            assert!(text.join("\n").contains("Matches"));
+
+            app.screen = Screen::Search;
+            for mode in [
+                SearchMode::Manual,
+                SearchMode::Collection,
+                SearchMode::Random,
+            ] {
+                app.search.mode = mode;
+                let text = render_text(&mut app, width, height).join("\n");
+                assert!(text.contains("Manual"));
+                assert!(text.contains("Collection"));
+                assert!(text.contains("Random"));
+                assert!(text.contains("Results"));
+            }
+
+            app.modal = Some(Modal::Help);
+            let text = render_text(&mut app, width, height).join("\n");
+            assert!(text.contains("Navigation"));
+            assert!(text.contains("Context"));
+            app.modal = None;
+
+            app.screen = Screen::Deck;
+            let _ = render_text(&mut app, width, height);
+        }
+    }
+
+    #[test]
+    fn compact_forms_flow_without_stretching_across_half_screen() {
+        let mut app = make_app();
+        app.screen = Screen::Matches;
+        let text = render_text(&mut app, 80, 24);
+        let joined = text.join("\n");
+        assert!(joined.contains("min%"));
+        assert!(joined.contains("size>="));
+        assert!(joined.contains("format"));
+        assert!(joined.contains("scan"));
+        assert!(joined.contains("help"));
+        assert!(!joined.contains("Press Enter"));
+        // At 80x24 the 10 filters fit in two inline rows (4-row panel).
+        assert_eq!(text.iter().filter(|line| line.contains('╭')).count(), 2);
+        assert!(text[1].contains("╭ Matches"));
+        assert!(text[4].starts_with('╰'));
+        assert!(text[2].contains("e errors shown"));
+        assert!(text[3].contains("f format all"));
+
+        // Manual Search fits all key-labelled fields on one compact row at 80x24.
+        app.screen = Screen::Search;
+        let text = render_text(&mut app, 80, 24);
+        assert!(text[1].contains("╭ Search"));
+        assert!(text[1].contains("a"));
+        assert!(text[1].contains("switch"));
+        assert!(text[2].contains("S source Arch"));
+        assert!(text[2].contains("f formats all"));
+        assert!(text[2].contains("F force no"));
+        assert!(text[3].contains("0%"));
+        assert!(text[4].starts_with('╰'));
+
+        // Collection and Random keep their buttons on one compact row.
+        for (mode, expected) in [
+            (SearchMode::Collection, "c input Collection"),
+            (SearchMode::Random, "F force no"),
+        ] {
+            app.search.mode = mode;
+            let text = render_text(&mut app, 80, 24);
+            assert!(text[1].contains("╭ Search"));
+            assert!(text[1].contains("switch"));
+            assert!(text[2].contains(expected));
+            assert!(text[5].starts_with('╰'));
+        }
+
+        // Every search mode has its own accent color.
+        let colors = [
+            search_mode_color(SearchMode::Manual),
+            search_mode_color(SearchMode::Collection),
+            search_mode_color(SearchMode::Random),
+        ];
+        assert_ne!(colors[0], colors[1]);
+        assert_ne!(colors[1], colors[2]);
+        assert_ne!(colors[0], colors[2]);
+    }
+
+    #[test]
+    fn draws_deck_detail_with_compact_metadata_and_table() {
+        let mut app = make_app();
+        app.screen = Screen::Deck;
+        app.detail = Some(DeckOwnership {
+            provider_id: "abc123".into(),
+            name: "Test Deck".into(),
+            format: "Standard".into(),
+            url: "https://www.moxfield.com/decks/abc123".into(),
+            source: Some("Moxfield".into()),
+            owned_total: 2,
+            need_total: 4,
+            cards: vec![
+                crate::matching::DeckCardRow {
+                    name: "Lightning Bolt".into(),
+                    set: "LEA".into(),
+                    cn: "161".into(),
+                    need: 4,
+                    owned: 2,
+                    via: String::new(),
+                    complete: false,
+                    rarity: "common".into(),
+                },
+                crate::matching::DeckCardRow {
+                    name: "Island".into(),
+                    set: "THB".into(),
+                    cn: "1".into(),
+                    need: 0,
+                    owned: 0,
+                    via: String::new(),
+                    complete: true,
+                    rarity: "common".into(),
+                },
+            ],
+        });
+        for (width, height) in [(80, 24), (70, 20), (120, 30)] {
+            let text = render_text(&mut app, width, height).join("\n");
+            assert!(text.contains("Test Deck"));
+            assert!(text.contains("Cards"));
+            assert!(text.contains("Lightning Bolt"));
+            assert!(text.contains("WC"));
+            assert!(text.contains("Arena"));
+            assert!(text.contains("w wildcards"));
+            assert!(text.contains("a arena"));
+            assert!(text.contains("f format Standard"));
+            assert!(text.contains("https://www.moxfield.com/decks/abc123"));
+        }
+    }
+
+    #[test]
+    fn modal_actions_are_rendered_in_footer() {
+        let mut app = make_app();
+        app.modal = Some(Modal::Input {
+            title: "Test".into(),
+            value: "abc".into(),
+            kind: InputKind::SearchDeck,
+        });
+        let text = render_text(&mut app, 80, 24).join("\n");
+        assert!(text.contains("apply"));
+        assert!(text.contains("cancel"));
+        assert!(text.contains("clear"));
+    }
+}
