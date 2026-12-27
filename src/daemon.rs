@@ -716,6 +716,14 @@ pub fn ensure_daemon() -> Result<DaemonClient, String> {
         }
     }
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+
     cmd.spawn()
         .map_err(|e| format!("failed to spawn daemon: {e}"))?;
 

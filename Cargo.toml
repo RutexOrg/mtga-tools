@@ -19,7 +19,7 @@ flate2 = "1"
 urlencoding = "2"
 directories = "6.0.0"
 
-impersonate-rs = { git = "https://github.com/rutexd/impersonate-rs", rev = "29108a9bf68362e8bc095fc7b9d545af4ac2ddaf" }
+impersonate-rs = { git = "https://github.com/rutexd/impersonate-rs", rev = "2598d1e4b60cd2dec32c7994ebf97fa3d99519fe" }
 ratatui = "0.28"
 crossterm = "0.28"
 

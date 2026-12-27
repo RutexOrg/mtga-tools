@@ -246,8 +246,6 @@ checksum = "3a45ee8994e5307cb4c60cfc1c20bf7263ffb771ddc135c9f768a14bcbc15b09"
 dependencies = [
  "curl-sys",
  "libc",
- "openssl-probe",
- "openssl-sys",
  "schannel",
  "socket2",
  "windows-sys 0.61.2",
@@ -262,7 +260,6 @@ dependencies = [
  "cc",
  "libc",
  "libz-sys",
- "openssl-sys",
  "pkg-config",
  "vcpkg",
  "windows-sys 0.61.2",
@@ -460,7 +457,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 [[package]]
 name = "impersonate-rs"
 version = "0.1.3"
-source = "git+https://github.com/rutexd/impersonate-rs?rev=29108a9bf68362e8bc095fc7b9d545af4ac2ddaf#29108a9bf68362e8bc095fc7b9d545af4ac2ddaf"
+source = "git+https://github.com/rutexd/impersonate-rs?rev=2598d1e4b60cd2dec32c7994ebf97fa3d99519fe#2598d1e4b60cd2dec32c7994ebf97fa3d99519fe"
 dependencies = [
  "anyhow",
  "clap",
@@ -655,24 +652,6 @@ name = "once_cell_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
-
-[[package]]
-name = "openssl-probe"
-version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d05e27ee213611ffe7d6348b942e8f942b37114c00cc03cec254295a4a17852e"
-
-[[package]]
-name = "openssl-sys"
-version = "0.9.117"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b47e7e6bb2c38cd930d25a23b40fa52e068c10e85f3e03a7f5ba5aaca5713695"
-dependencies = [
- "cc",
- "libc",
- "pkg-config",
- "vcpkg",
-]
 
 [[package]]
 name = "option-ext"

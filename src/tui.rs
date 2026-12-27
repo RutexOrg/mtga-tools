@@ -6125,8 +6125,10 @@ fn open_url(url: &str) -> io::Result<()> {
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "", url])
+        // Avoid cmd.exe shell parsing (e.g. '&' in URLs) by launching through
+        // Explorer, which delegates to the default browser/protocol handler.
+        Command::new("explorer")
+            .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
