@@ -73,7 +73,7 @@ an option to skip the card filter. Switching providers revalidates the card.
 | `Enter` / `Space` | edit field / toggle source or force refetch (filters); open selected deck (results) |
 | `Enter` / `s` | in card suggestion popup: select suggestion / skip card filter |
 | `f` | open multi-select formats dropdown (`Space` toggle, `a` all, `c` clear, `Enter` apply) |
-| `a` | switch manual / collection-auto search |
+| `a` | cycle manual / collection-auto / random mode |
 | `c` | in auto mode: switch source (collection / clipboard) |
 | `s` / `x` | start search / cancel search |
 | `R` | reset saved collection search state |
@@ -87,6 +87,18 @@ an option to skip the card filter. Switching providers revalidates the card.
 Found decks are downloaded into the database as the search progresses; press
 `Enter` on a found deck to open its detail screen (the same view as from
 Matches), then `Esc` returns to the found-decks list.
+
+### Random mode
+
+`a` cycles the Search screen through **Manual -> Collection Auto -> Random**.
+Random mode uses Moxfield and accepts the selected formats (all formats when
+none are selected). Each pass fetches exactly five random search-result pages,
+with each page using its own randomly chosen format, then immediately downloads
+all decks from those pages and saves them to the DB. After the pass completes it
+automatically starts the next batch with new random pages/formats and keeps
+going until cancelled with `x`. Each page is up to 100 decks; Moxfield caps a
+search slice at 10,000 results (100 pages). Already saved decks are skipped
+unless force refetch is enabled.
 
 ### Deck screen
 

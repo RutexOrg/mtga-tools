@@ -8,7 +8,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::api::archidekt::{ArchidektAPI, DeckFormat, DeckQuery, OrderBy};
-use crate::api::moxfield::{MoxfieldAPI, MoxfieldFormat, MoxfieldQuery, SortDirection, SortType};
+use crate::api::moxfield::{
+    MoxfieldAPI, MoxfieldFormat, MoxfieldQuery, MoxfieldRandomSampler, SortDirection, SortType,
+};
 use crate::db::Db;
 use ratatui::style::Color;
 
@@ -113,6 +115,8 @@ pub struct SearchJobParams {
     pub formats: Vec<String>,
     pub limit: u32,
     pub force: bool,
+    #[serde(default)]
+    pub random: bool,
 }
 
 
@@ -203,6 +207,225 @@ pub fn run_search_job(
         } else {
             None
         };
+
+        if params.random && params.source == SearchSource::Moxfield {
+            let formats: Vec<MoxfieldFormat> = params
+                .formats
+                .iter()
+                .map(|f| MoxfieldFormat::from_str(f))
+                .collect();
+            let query = MoxfieldQuery {
+                card_id: mox_card_id.clone(),
+                deck_name: params.deck_name.clone(),
+                limit: None,
+                ..Default::default()
+            };
+            let mut sampler = MoxfieldRandomSampler::new(query, formats);
+            let mut items: Vec<SearchDeckItem> = Vec::new();
+            let mut seen_ids: HashSet<String> = HashSet::new();
+            let mut fetched = 0u32;
+            let mut skipped = 0u32;
+            let mut cancelled = false;
+            let mut batch_no = 0u32;
+            let deck_limit = (params.limit > 0).then_some(params.limit);
+
+            while !cancel.load(Ordering::SeqCst) {
+                if let Some(limit) = deck_limit {
+                    if items.len() as u32 >= limit {
+                        break;
+                    }
+                }
+                batch_no += 1;
+                let found_before = items.len() as u32;
+                let on_page = |fmt: &str, page: u32, total: Option<u32>| {
+                    send(SearchEvent::Progress {
+                        found: found_before,
+                        total: deck_limit.unwrap_or(found_before.max(1)),
+                        fetched,
+                        skipped,
+                        message: format!(
+                            "Random batch {batch_no} [{fmt}]: page {page}/{}",
+                            total.map(|t| t.to_string()).unwrap_or_else(|| "?".into())
+                        ),
+                    });
+                };
+                let batch_decks = sampler
+                    .next_batch(5, Some(&wait_cb), Some(&on_page))
+                    .map_err(|e| format!("Moxfield random search failed: {e}"))?;
+
+                let mut new_decks = Vec::new();
+                for deck in batch_decks {
+                    if seen_ids.insert(deck.id.clone()) {
+                        new_decks.push(deck);
+                    }
+                }
+                if let Some(limit) = deck_limit {
+                    let remaining = limit.saturating_sub(items.len() as u32) as usize;
+                    if remaining == 0 {
+                        break;
+                    }
+                    new_decks.truncate(remaining);
+                }
+                if new_decks.is_empty() {
+                    continue;
+                }
+
+                let base = items.len();
+                for deck in &new_decks {
+                    items.push(SearchDeckItem {
+                        id: deck.id.clone(),
+                        name: deck.name.clone(),
+                        format: deck.format.clone(),
+                        size: deck.size,
+                        source: params.source,
+                        status: SearchDeckStatus::Pending,
+                    });
+                }
+                let found = items.len() as u32;
+                let total = deck_limit.unwrap_or(found.max(1));
+                send(SearchEvent::Found {
+                    decks: items.clone(),
+                });
+                send(SearchEvent::Progress {
+                    found,
+                    total,
+                    fetched,
+                    skipped,
+                    message: format!(
+                        "Random batch {batch_no}: {} decks selected, downloading...",
+                        new_decks.len()
+                    ),
+                });
+
+                let ids: Vec<&str> = new_decks.iter().map(|d| d.id.as_str()).collect();
+                let cached = if params.force {
+                    HashSet::new()
+                } else {
+                    db.existing_deck_ids(&ids)
+                        .map_err(|e| format!("Existing deck lookup failed: {e}"))?
+                };
+
+                for (i, deck) in new_decks.iter().enumerate() {
+                    if cancel.load(Ordering::SeqCst) {
+                        cancelled = true;
+                        break;
+                    }
+                    let status = if cached.contains(&deck.id) {
+                        skipped += 1;
+                        SearchDeckStatus::Skipped
+                    } else {
+                        SearchDeckStatus::Fetching
+                    };
+                    if let Some(item) = items.get_mut(base + i) {
+                        item.status = status.clone();
+                    }
+                    send(SearchEvent::DeckStatus {
+                        id: deck.id.clone(),
+                        status: status.clone(),
+                    });
+
+                    if matches!(status, SearchDeckStatus::Skipped) {
+                        send(SearchEvent::Progress {
+                            found,
+                            total,
+                            fetched,
+                            skipped,
+                            message: format!(
+                                "Random batch {batch_no}: {}/{} skipped {} (already in DB)",
+                                i + 1,
+                                new_decks.len(),
+                                deck.name
+                            ),
+                        });
+                        continue;
+                    }
+
+                    send(SearchEvent::Progress {
+                        found,
+                        total,
+                        fetched,
+                        skipped,
+                        message: format!(
+                            "Random batch {batch_no}: {}/{} fetching {} [{}]",
+                            i + 1,
+                            new_decks.len(),
+                            deck.name,
+                            deck.format
+                        ),
+                    });
+
+                    let fetched_result = MoxfieldAPI::fetch_deck(&deck.id, Some(&wait_cb))
+                        .map_err(|e| e.to_string());
+                    match fetched_result {
+                        Ok(detail) => {
+                            let saved = db.insert_deck(&detail).and_then(|_| {
+                                db.replace_cards(&detail.provider_id, &detail.card_entries())
+                            });
+                            if let Err(e) = saved {
+                                let status =
+                                    SearchDeckStatus::Error(format!("save failed: {e}"));
+                                if let Some(item) = items.get_mut(base + i) {
+                                    item.status = status.clone();
+                                }
+                                send(SearchEvent::DeckStatus {
+                                    id: deck.id.clone(),
+                                    status,
+                                });
+                                continue;
+                            }
+                            fetched += 1;
+                            let status = SearchDeckStatus::Saved;
+                            if let Some(item) = items.get_mut(base + i) {
+                                item.status = status.clone();
+                            }
+                            send(SearchEvent::DeckStatus {
+                                id: deck.id.clone(),
+                                status,
+                            });
+                            send(SearchEvent::Progress {
+                                found,
+                                total,
+                                fetched,
+                                skipped,
+                                message: format!(
+                                    "Random batch {batch_no}: saved {}",
+                                    detail.name
+                                ),
+                            });
+                        }
+                        Err(e) => {
+                            let status = SearchDeckStatus::Error(e);
+                            if let Some(item) = items.get_mut(base + i) {
+                                item.status = status.clone();
+                            }
+                            send(SearchEvent::DeckStatus {
+                                id: deck.id.clone(),
+                                status,
+                            });
+                            send(SearchEvent::Progress {
+                                found,
+                                total,
+                                fetched,
+                                skipped,
+                                message: format!(
+                                    "Random batch {batch_no}: failed {}",
+                                    deck.name
+                                ),
+                            });
+                        }
+                    }
+                }
+
+                if cancelled {
+                    break;
+                }
+            }
+            if cancel.load(Ordering::SeqCst) {
+                cancelled = true;
+            }
+
+            return Ok((items.len() as u32, fetched, skipped, cancelled));
+        }
 
         let mut decks: Vec<crate::share::DeckSummary> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();

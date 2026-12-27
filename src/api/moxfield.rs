@@ -6,6 +6,7 @@ use serde_json::{from_str, to_string};
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread::sleep;
 use std::time::{Duration, SystemTime};
@@ -18,6 +19,7 @@ use crate::db::Db;
 use crate::share::{DeckCard, DeckDetail, DeckSource, DeckSummary};
 
 const PAGE_SIZE: u32 = 100;
+const MAX_SEARCH_PAGES: u32 = 100;
 const MAX_RETRIES: u32 = 8;
 const BASE_RETRY_DELAY: Duration = Duration::from_secs(2);
 const SEARCH_DELAY: Duration = Duration::from_millis(1100);
@@ -382,6 +384,50 @@ pub fn fetch_delay() {
     *last = SystemTime::now();
 }
 
+/// Small dependency-free PRNG. Moxfield has no random sort, so random mode
+/// samples random pages from normal search slices.
+pub struct Rng {
+    state: u64,
+}
+
+impl Rng {
+    pub fn from_entropy() -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x1234_5678_9abc_def0);
+        let counter = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+        let seed = nanos
+            ^ (std::process::id() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ counter.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        Self { state: seed }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub fn below(&mut self, upper: u32) -> u32 {
+        if upper <= 1 {
+            0
+        } else {
+            (self.next_u64() % upper as u64) as u32
+        }
+    }
+
+    pub fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            let j = self.below((i + 1) as u32) as usize;
+            items.swap(i, j);
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct MoxfieldQuery {
     pub filter: Option<String>,
@@ -651,6 +697,46 @@ impl MoxfieldAPI {
         Ok(CARD_ID_CACHE.lock().unwrap().get(&key).cloned())
     }
 
+    fn fetch_search_page(
+        client: &Client,
+        query: &MoxfieldQuery,
+        commander_id: Option<&str>,
+        page: u32,
+        wait: Option<&dyn Fn(Duration)>,
+    ) -> Result<MoxSearchResponse, Box<dyn Error>> {
+        page_delay();
+        let url = format!(
+            "https://api2.moxfield.com/v2/decks/search?pageNumber={page}&pageSize={PAGE_SIZE}&{}",
+            query.search_params(commander_id)
+        );
+        let resp = Self::send_with_retry(client, &url, wait)?;
+        let status = resp.status();
+        if status != 200 {
+            let text = resp.text().unwrap_or_default();
+            return Err(format!("Moxfield API error {status} on page {page}: {text:.200}").into());
+        }
+        Ok(resp.json()?)
+    }
+
+    fn search_deck_to_summary(sd: MoxSearchDeck) -> DeckSummary {
+        let owner = sd
+            .created_by_user
+            .or_else(|| sd.authors.first().cloned())
+            .map(|a| a.user_name)
+            .unwrap_or_default();
+        DeckSummary {
+            id: sd.public_id,
+            name: sd.name,
+            format: MoxfieldFormat::from_str(&sd.format).to_string(),
+            size: sd.mainboard_count + sd.sideboard_count,
+            view_count: sd.view_count,
+            owner,
+            created_at: sd.created_at_utc,
+            updated_at: sd.last_updated_at_utc,
+            public_url: sd.public_url,
+        }
+    }
+
     pub fn find_decks(
         query: &MoxfieldQuery,
         wait: Option<&dyn Fn(Duration)>,
@@ -799,22 +885,7 @@ impl MoxfieldAPI {
             let remaining = limit.saturating_sub(all.len() as u32) as usize;
             let mut page_decks = Vec::new();
             for sd in search.data.into_iter().take(remaining) {
-                let owner = sd
-                    .created_by_user
-                    .or_else(|| sd.authors.first().cloned())
-                    .map(|a| a.user_name)
-                    .unwrap_or_default();
-                let deck = DeckSummary {
-                    id: sd.public_id.clone(),
-                    name: sd.name,
-                    format: MoxfieldFormat::from_str(&sd.format).to_string(),
-                    size: sd.mainboard_count + sd.sideboard_count,
-                    view_count: sd.view_count,
-                    owner,
-                    created_at: sd.created_at_utc,
-                    updated_at: sd.last_updated_at_utc,
-                    public_url: sd.public_url,
-                };
+                let deck = Self::search_deck_to_summary(sd);
                 if seen.insert(deck.id.clone()) {
                     all.push(deck.clone());
                     page_decks.push(deck);
@@ -906,6 +977,147 @@ impl MoxfieldAPI {
             source: DeckSource::Moxfield,
             cards,
         })
+    }
+}
+
+#[derive(Default)]
+struct RandomSliceState {
+    total_pages: Option<u32>,
+    used_pages: HashSet<u32>,
+}
+
+/// Feeds random batches of Moxfield search pages. Each page in a batch is
+/// fetched for its own randomly selected format and random page of that
+/// format's search slice.
+pub struct MoxfieldRandomSampler {
+    query: MoxfieldQuery,
+    formats: Vec<MoxfieldFormat>,
+    rng: Rng,
+    slices: HashMap<String, RandomSliceState>,
+}
+
+impl MoxfieldRandomSampler {
+    pub fn new(query: MoxfieldQuery, formats: Vec<MoxfieldFormat>) -> Self {
+        let formats = if formats.is_empty() {
+            ALL_FORMATS.to_vec()
+        } else {
+            formats
+        };
+        Self {
+            query,
+            formats,
+            rng: Rng::from_entropy(),
+            slices: HashMap::new(),
+        }
+    }
+
+    pub fn next_batch(
+        &mut self,
+        pages: u32,
+        wait: Option<&dyn Fn(Duration)>,
+        progress: Option<&dyn Fn(&str, u32, Option<u32>)>,
+    ) -> Result<Vec<DeckSummary>, Box<dyn Error>> {
+        let client = MoxfieldAPI::client();
+        let pages = pages.max(1);
+        let commander_id = self
+            .query
+            .commander
+            .as_ref()
+            .map(|c| MoxfieldAPI::card_name_to_id(c, wait))
+            .transpose()?
+            .flatten()
+            .or_else(|| self.query.commander_card_id.clone());
+
+        let sort_types = [
+            SortType::Updated,
+            SortType::Created,
+            SortType::Views,
+            SortType::Likes,
+            SortType::Comments,
+        ];
+        let sort_directions = [SortDirection::Ascending, SortDirection::Descending];
+
+        // One cycle fetches exactly `pages` pages. Each page gets its own
+        // randomly chosen format (without repeating a format inside a cycle
+        // while other formats remain).
+        let mut format_pool = self.formats.clone();
+        let mut decks = Vec::new();
+        let mut fetched_pages = 0u32;
+        let mut attempts = 0u32;
+        let max_attempts = pages.saturating_mul(self.formats.len().max(1) as u32).max(pages);
+
+        while fetched_pages < pages && attempts < max_attempts {
+            attempts += 1;
+            if format_pool.is_empty() {
+                format_pool = self.formats.clone();
+            }
+            let format_idx = self.rng.below(format_pool.len() as u32) as usize;
+            let format = format_pool.swap_remove(format_idx);
+            let sort_type = sort_types[self.rng.below(sort_types.len() as u32) as usize];
+            let sort_direction =
+                sort_directions[self.rng.below(sort_directions.len() as u32) as usize];
+
+            let mut fmt_query = self.query.clone();
+            fmt_query.format = Some(format.clone());
+            fmt_query.sort_type = sort_type;
+            fmt_query.sort_direction = sort_direction;
+
+            let fmt_name = format.to_string();
+            let key = format!("{fmt_name}|{sort_type}|{sort_direction}");
+
+            let (page, known_total_pages) = {
+                let state = self.slices.entry(key.clone()).or_default();
+                if let Some(total_pages) = state.total_pages {
+                    if total_pages == 0 {
+                        continue;
+                    }
+                    if state.used_pages.len() >= total_pages as usize {
+                        state.used_pages.clear();
+                    }
+                    let mut available: Vec<u32> = (1..=total_pages)
+                        .filter(|p| !state.used_pages.contains(p))
+                        .collect();
+                    if available.is_empty() {
+                        state.used_pages.clear();
+                        available = (1..=total_pages).collect();
+                    }
+                    let page = available[self.rng.below(available.len() as u32) as usize];
+                    (page, Some(total_pages))
+                } else {
+                    // Moxfield caps results at 10,000 and pageSize is 100.
+                    // The response updates totalPages after the first request
+                    // for this slice, so unknown slices start from the cap.
+                    (1 + self.rng.below(MAX_SEARCH_PAGES), None)
+                }
+            };
+
+            if let Some(p) = progress {
+                p(&fmt_name, page, known_total_pages);
+            }
+            let resp = MoxfieldAPI::fetch_search_page(
+                &client,
+                &fmt_query,
+                commander_id.as_deref(),
+                page,
+                wait,
+            )?;
+            fetched_pages += 1;
+
+            {
+                let state = self.slices.entry(key).or_default();
+                state.total_pages = Some(resp.total_pages);
+                state.used_pages.insert(page);
+            }
+
+            for sd in resp.data {
+                decks.push(MoxfieldAPI::search_deck_to_summary(sd));
+            }
+        }
+
+        let mut seen = HashSet::new();
+        decks.retain(|deck| seen.insert(deck.id.clone()));
+        self.rng.shuffle(&mut decks);
+        Ok(decks)
     }
 }
 

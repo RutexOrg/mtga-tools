@@ -197,6 +197,7 @@ enum AutoSource {
 enum SearchMode {
     Manual,
     Collection,
+    Random,
 }
 
 struct SearchState {
@@ -234,7 +235,7 @@ struct SearchState {
 }
 
 impl SearchState {
-    const FIELD_COUNT: usize = 7;
+    const FIELD_COUNT: usize = 6;
 
     fn new() -> Self {
         Self {
@@ -564,10 +565,10 @@ impl App {
         } else {
             SearchSource::Archidekt
         };
-        self.search.mode = if saved.mode == "collection" {
-            SearchMode::Collection
-        } else {
-            SearchMode::Manual
+        self.search.mode = match saved.mode.as_str() {
+            "collection" => SearchMode::Collection,
+            "random" => SearchMode::Random,
+            _ => SearchMode::Manual,
         };
         self.search.card_name = saved.card_name;
         self.search.deck_name = saved.deck_name;
@@ -575,6 +576,8 @@ impl App {
         if self.search.mode == SearchMode::Collection {
             self.search.source = SearchSource::Moxfield;
             self.search.limit = "100000".into();
+        } else if self.search.mode == SearchMode::Random {
+            self.search.source = SearchSource::Moxfield;
         } else if !saved.limit.trim().is_empty() {
             self.search.limit = saved.limit;
         }
@@ -587,11 +590,7 @@ impl App {
     fn save_search_settings(&self) {
         let settings = SearchSettingsSaved {
             source: self.search.source.label().to_string(),
-            mode: if self.search.mode == SearchMode::Collection {
-                "collection".into()
-            } else {
-                "manual".into()
-            },
+            mode: self.search_mode_name().to_string(),
             card_name: self.search.card_name.clone(),
             deck_name: self.search.deck_name.clone(),
             formats: self.search.formats.clone(),
@@ -618,11 +617,7 @@ impl App {
             arena_format: self.arena_format.to_string(),
             search: SearchSettingsSaved {
                 source: self.search.source.label().to_string(),
-                mode: if self.search.mode == SearchMode::Collection {
-                    "collection".into()
-                } else {
-                    "manual".into()
-                },
+                mode: self.search_mode_name().to_string(),
                 card_name: self.search.card_name.clone(),
                 deck_name: self.search.deck_name.clone(),
                 formats: self.search.formats.clone(),
@@ -662,10 +657,10 @@ impl App {
         } else {
             SearchSource::Archidekt
         };
-        self.search.mode = if state.search.mode == "collection" {
-            SearchMode::Collection
-        } else {
-            SearchMode::Manual
+        self.search.mode = match state.search.mode.as_str() {
+            "collection" => SearchMode::Collection,
+            "random" => SearchMode::Random,
+            _ => SearchMode::Manual,
         };
         self.search.card_name = state.search.card_name;
         self.search.deck_name = state.search.deck_name;
@@ -674,6 +669,9 @@ impl App {
             self.search.limit = state.search.limit;
         }
         self.search.force = state.search.force;
+        if self.search.mode == SearchMode::Random {
+            self.search.source = SearchSource::Moxfield;
+        }
         if self.search.mode == SearchMode::Collection {
             self.refresh_auto_search_cards();
         }
@@ -800,7 +798,7 @@ impl App {
             .position(|name| !self.search.auto_completed.contains(&normalize_name(name)))
             .unwrap_or(total);
         self.search.auto_index = index;
-        if index < total {
+        if index < total && self.search.mode != SearchMode::Random {
             self.search.mode = SearchMode::Manual;
             self.search.auto_running = false;
             self.status = format!(
@@ -1041,6 +1039,10 @@ impl App {
             self.search.formats = job.params.formats.clone();
             self.search.limit = job.params.limit.to_string();
             self.search.force = job.params.force;
+            if job.params.random {
+                self.search.mode = SearchMode::Random;
+                self.search.source = SearchSource::Moxfield;
+            }
         }
     }
 
@@ -1117,6 +1119,14 @@ impl App {
                             self.search.message = format!("Error: {err}");
                             self.status = format!("Search failed: {err}");
                             self.status_error = true;
+                        } else if self.search.mode == SearchMode::Random {
+                            self.search.message = format!(
+                                "Random batch finished: {fetched} saved, {skipped} skipped, {found} found"
+                            );
+                            self.status = format!(
+                                "Random batch finished: {fetched} saved, {skipped} skipped. Press s for another batch."
+                            );
+                            self.status_error = false;
                         } else {
                             self.search.message = format!(
                                 "Finished: {fetched} saved, {skipped} skipped, {found} found"
@@ -2773,24 +2783,46 @@ impl App {
             self.status_error = true;
             return;
         }
-        if self.search.mode == SearchMode::Manual {
-            self.refresh_auto_search_cards();
-            if self.search.auto_index >= self.search.auto_cards.len() {
-                self.search.auto_index = 0;
+        match self.search.mode {
+            SearchMode::Manual => {
+                self.refresh_auto_search_cards();
+                if self.search.auto_index >= self.search.auto_cards.len() {
+                    self.search.auto_index = 0;
+                }
+                self.search.mode = SearchMode::Collection;
+                self.search.auto_running = false;
+                self.search.set_source(SearchSource::Moxfield);
+                self.search.limit = "100000".into();
+                self.status = format!(
+                    "Auto search mode: {} collection cards, Moxfield, limit 100000.",
+                    self.search.auto_cards.len()
+                );
+                self.status_error = false;
             }
-            self.search.mode = SearchMode::Collection;
-            self.search.auto_running = false;
-            self.search.source = SearchSource::Moxfield;
-            self.search.limit = "100000".into();
-            self.status = format!(
-                "Auto search mode: {} collection cards, Moxfield, limit 100000.",
-                self.search.auto_cards.len()
-            );
-            self.status_error = false;
-        } else {
-            self.search.mode = SearchMode::Manual;
-            self.status = "Manual search mode.".into();
-            self.status_error = false;
+            SearchMode::Collection => {
+                self.search.mode = SearchMode::Random;
+                self.search.auto_running = false;
+                self.search.set_source(SearchSource::Moxfield);
+                self.search.focus_results = false;
+                self.status =
+                    "Random mode: Moxfield, 5 random pages per batch, repeats until cancelled."
+                        .into();
+                self.status_error = false;
+            }
+            SearchMode::Random => {
+                self.search.mode = SearchMode::Manual;
+                self.search.focus_results = false;
+                self.status = "Manual search mode.".into();
+                self.status_error = false;
+            }
+        }
+    }
+
+    fn search_mode_name(&self) -> &'static str {
+        match self.search.mode {
+            SearchMode::Manual => "manual",
+            SearchMode::Collection => "collection",
+            SearchMode::Random => "random",
         }
     }
 
@@ -2898,12 +2930,17 @@ impl App {
             self.status_error = false;
             return;
         }
-        let limit: u32 = match self.search.limit.parse() {
-            Ok(v) if v > 0 => v,
-            _ => {
-                self.status = format!("Invalid limit: '{}'", self.search.limit);
-                self.status_error = true;
-                return;
+        let is_random = self.search.mode == SearchMode::Random;
+        let limit: u32 = if is_random {
+            0
+        } else {
+            match self.search.limit.parse() {
+                Ok(v) if v > 0 => v,
+                _ => {
+                    self.status = format!("Invalid limit: '{}'", self.search.limit);
+                    self.status_error = true;
+                    return;
+                }
             }
         };
         if let Some(old) = self.search.cancel.take() {
@@ -2922,19 +2959,32 @@ impl App {
         self.search.results.clear();
         self.search.selected = 0;
         self.search.offset = 0;
-        self.search.message = "Starting search...".into();
-        self.status = format!("Searching {}...", self.search.source.label());
+        self.search.message = if is_random {
+            "Starting random search...".into()
+        } else {
+            "Starting search...".into()
+        };
+        self.status = if is_random {
+            "Searching random Moxfield pages...".into()
+        } else {
+            format!("Searching {}...", self.search.source.label())
+        };
         self.status_error = false;
 
+        let source = if is_random {
+            SearchSource::Moxfield
+        } else {
+            self.search.source
+        };
         let params = SearchJobParams {
             db_path: self.db_path.clone(),
-            source: self.search.source,
-            card_name: if self.search.card_name.trim().is_empty() {
+            source,
+            card_name: if is_random || self.search.card_name.trim().is_empty() {
                 None
             } else {
                 Some(self.search.card_name.trim().to_string())
             },
-            deck_name: if self.search.deck_name.trim().is_empty() {
+            deck_name: if is_random || self.search.deck_name.trim().is_empty() {
                 None
             } else {
                 Some(self.search.deck_name.trim().to_string())
@@ -2942,6 +2992,7 @@ impl App {
             formats: self.search.formats.clone(),
             limit,
             force: self.search.force,
+            random: is_random,
         };
         if let Some(client) = self.daemon.as_mut() {
             // Run search in the daemon so it persists across TUI restarts.
@@ -3076,6 +3127,81 @@ impl App {
         match self.search.mode {
             SearchMode::Manual => self.handle_manual_search_key(key),
             SearchMode::Collection => self.handle_collection_search_key(key),
+            SearchMode::Random => self.handle_random_search_key(key),
+        }
+    }
+
+    fn handle_random_search_key(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Char('q') => {}
+            KeyCode::Char('?') => self.modal = Some(Modal::Help),
+            KeyCode::Char('1') => {
+                self.cancel_card_lookup();
+                self.screen = Screen::Matches;
+            }
+            KeyCode::Char('2') => self.screen = Screen::Search,
+            KeyCode::Char('3') => {
+                if self.detail.is_some() {
+                    self.cancel_card_lookup();
+                    self.screen = Screen::Deck;
+                }
+            }
+            KeyCode::Tab => {
+                self.search.focus_results = !self.search.focus_results;
+            }
+            KeyCode::BackTab => self.search.focus_results = false,
+            KeyCode::Esc | KeyCode::Backspace => {
+                if self.search.focus_results && !self.search.results.is_empty() {
+                    self.search.focus_results = false;
+                } else {
+                    self.cancel_card_lookup();
+                    self.screen = Screen::Matches;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                if self.search.focus_results {
+                    self.search.selected = self.search.selected.saturating_sub(1);
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if self.search.focus_results {
+                    let max = self.search.results.len().saturating_sub(1);
+                    self.search.selected = (self.search.selected + 1).min(max);
+                }
+            }
+            KeyCode::PageUp => {
+                if self.search.focus_results {
+                    self.search.selected = self.search.selected.saturating_sub(10);
+                }
+            }
+            KeyCode::PageDown => {
+                if self.search.focus_results {
+                    let max = self.search.results.len().saturating_sub(1);
+                    self.search.selected = (self.search.selected + 10).min(max);
+                }
+            }
+            KeyCode::Home => {
+                if self.search.focus_results {
+                    self.search.selected = 0;
+                }
+            }
+            KeyCode::End => {
+                if self.search.focus_results {
+                    self.search.selected = self.search.results.len().saturating_sub(1);
+                }
+            }
+            KeyCode::Enter => {
+                if self.search.focus_results {
+                    self.open_search_result();
+                }
+            }
+            KeyCode::Char('a') => self.toggle_search_mode(),
+            KeyCode::Char('f') => self.open_format_picker(),
+            KeyCode::Char('s') => self.start_search(),
+            KeyCode::Char('x') => self.cancel_search(),
+            KeyCode::Char('o') => self.open_current_url(),
+            KeyCode::Char('y') => self.copy_current_url(),
+            _ => {}
         }
     }
 
@@ -4212,10 +4338,10 @@ impl App {
             ])
             .split(area);
 
-        if self.search.mode == SearchMode::Manual {
-            self.draw_search_form(f, chunks[0]);
-        } else {
-            self.draw_collection_search_panel(f, chunks[0]);
+        match self.search.mode {
+            SearchMode::Manual => self.draw_search_form(f, chunks[0]),
+            SearchMode::Collection => self.draw_collection_search_panel(f, chunks[0]),
+            SearchMode::Random => self.draw_random_search_panel(f, chunks[0]),
         }
         if progress_h > 0 {
             self.draw_search_progress(f, chunks[1]);
@@ -4237,16 +4363,8 @@ impl App {
                 } else {
                     " AUTO READY "
                 },
-                if self.search.auto_running {
-                    Color::Black
-                } else {
-                    DIM
-                },
-                if self.search.auto_running {
-                    WARN
-                } else {
-                    CHIP_BG
-                },
+                Color::Black,
+                if self.search.auto_running { WARN } else { OK },
             ),
         ]);
         let border = if self.search.auto_running {
@@ -4315,17 +4433,14 @@ impl App {
         ]));
         lines.push(Line::from(vec![
             Span::styled("State ", dim_style()),
-            Span::styled(
+            chip(
                 if self.search.auto_running {
-                    "running"
+                    " RUNNING "
                 } else {
-                    "ready"
+                    " READY "
                 },
-                if self.search.auto_running {
-                    bold_style(WARN)
-                } else {
-                    text_style()
-                },
+                Color::Black,
+                if self.search.auto_running { WARN } else { OK },
             ),
             Span::raw("  "),
             Span::styled("Found so far ", dim_style()),
@@ -4347,6 +4462,104 @@ impl App {
         if inner.height >= lines.len() as u16 {
             f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
         }
+    }
+
+    fn draw_random_search_panel(&self, f: &mut Frame, area: Rect) {
+        let title = Line::from(vec![
+            title_span("Random Deck Discovery"),
+            source_span(Some(self.search.source.label())),
+            Span::raw("  "),
+            chip(" RANDOM ", Color::Black, ACCENT2),
+            Span::raw(" "),
+            key_chip("a"),
+            chip(
+                if self.search.running {
+                    " RUNNING "
+                } else {
+                    " READY "
+                },
+                Color::Black,
+                if self.search.running { WARN } else { OK },
+            ),
+        ]);
+        let border = if self.search.running {
+            WARN
+        } else {
+            PANEL_BORDER
+        };
+        let block = panel(title, border);
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        if inner.width < 10 || inner.height < 1 {
+            return;
+        }
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        let formats = if self.search.formats.is_empty() {
+            "all formats".to_string()
+        } else if self.search.formats.len() <= 4 {
+            self.search.formats_display()
+        } else {
+            format!(
+                "{} +{} more",
+                self.search.formats[..4].join(", "),
+                self.search.formats.len() - 4
+            )
+        };
+        lines.push(Line::from(vec![
+            Span::styled("Mode ", dim_style()),
+            chip(" RANDOM DOWNLOAD ", Color::Black, ACCENT2),
+            Span::raw("  "),
+            Span::styled("Batch ", dim_style()),
+            Span::styled("5 random search pages", bold_style(TEXT)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("Source ", dim_style()),
+            source_span(Some(self.search.source.label())),
+            Span::raw("  "),
+            Span::styled("Formats ", dim_style()),
+            Span::styled(formats, text_style()),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("State ", dim_style()),
+            chip(
+                if self.search.running {
+                    " RUNNING "
+                } else {
+                    " READY "
+                },
+                Color::Black,
+                if self.search.running { WARN } else { OK },
+            ),
+            Span::raw("  "),
+            Span::styled("Found so far ", dim_style()),
+            Span::styled(self.search.results.len().to_string(), bold_style(ACCENT)),
+            Span::raw("  "),
+            Span::styled("Downloaded ", dim_style()),
+            Span::styled(self.search.fetched.to_string(), bold_style(OK)),
+        ]));
+        let second = if self.search.results.is_empty() {
+            if self.search.running {
+                "Waiting for random pages...".to_string()
+            } else {
+                "Press s to start random downloads.".to_string()
+            }
+        } else {
+            self.search.message.clone()
+        };
+        lines.push(Line::from(Span::styled(second, dim_style())));
+        lines.push(Line::from(vec![
+            key_chip("s"),
+            Span::styled(" start  ", dim_style()),
+            key_chip("x"),
+            Span::styled(" cancel  ", dim_style()),
+            key_chip("f"),
+            Span::styled(" formats  ", dim_style()),
+            key_chip("Tab"),
+            Span::styled(" results  ", dim_style()),
+            key_chip("a"),
+            Span::styled(" mode", dim_style()),
+        ]));
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
     }
 
     fn draw_search_form(&self, f: &mut Frame, area: Rect) {
@@ -4745,7 +4958,7 @@ impl App {
             Screen::Search => key_hints_line(&[
                 ("Tab", "pane"),
                 ("Enter", "open/edit"),
-                ("a", "auto/manual"),
+                ("a", "next mode"),
                 ("f", "formats"),
                 ("s", "search"),
                 ("x", "cancel"),
@@ -4878,9 +5091,10 @@ impl App {
                     "Enter / s",
                     "in card picker: choose suggestion / skip card filter",
                 );
-                item(&mut lines, "a", "switch manual / collection-auto search");
+                item(&mut lines, "a", "cycle manual / collection-auto / random mode");
                 item(&mut lines, "c", "in auto mode: switch source collection / clipboard");
                 item(&mut lines, "s / x", "start search / cancel search");
+                item(&mut lines, "random mode", "Moxfield, formats; 5 random pages, download, repeat until x");
                 item(&mut lines, "R", "reset saved collection search state");
 
                 item(
