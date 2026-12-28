@@ -3,7 +3,12 @@ linker = "g++"
 rustflags = ["-C", "link-arg=-lstdc++"]
 
 [target.x86_64-unknown-linux-musl]
-linker = "musl-clang"
+linker = "x86_64-linux-musl-gcc"
+rustflags = ["-C", "target-feature=+crt-static"]
 
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+CC_x86_64_unknown_linux_musl = "x86_64-linux-musl-gcc"
+AR_x86_64_unknown_linux_musl = "x86_64-linux-musl-ar"

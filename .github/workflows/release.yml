@@ -37,13 +37,17 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools clang libc++-dev libc++abi-dev zip
+          sudo apt-get install -y zip
           rustup target add x86_64-unknown-linux-musl
 
+      - name: Install musl cross toolchain
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL --retry 3 https://musl.cc/x86_64-linux-musl-cross.tgz -o "$RUNNER_TEMP/musl-cross.tgz"
+          tar -xzf "$RUNNER_TEMP/musl-cross.tgz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/x86_64-linux-musl-cross/bin" >> "$GITHUB_PATH"
+
       - name: Build
-        env:
-          CC_x86_64_unknown_linux_musl: musl-gcc
-          AR_x86_64_unknown_linux_musl: ar
         run: cargo build --release ${{ matrix.build_args }}
 
       - name: Verify static Linux binary

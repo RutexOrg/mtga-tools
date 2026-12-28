@@ -457,7 +457,7 @@ checksum = "b9e0384b61958566e926dc50660321d12159025e767c18e043daf26b70104c39"
 [[package]]
 name = "impersonate-rs"
 version = "0.1.3"
-source = "git+https://github.com/rutexd/impersonate-rs?rev=2598d1e4b60cd2dec32c7994ebf97fa3d99519fe#2598d1e4b60cd2dec32c7994ebf97fa3d99519fe"
+source = "git+https://github.com/rutexd/impersonate-rs?rev=da439b4dbc615aba01f2de61d34076e92787aefd#da439b4dbc615aba01f2de61d34076e92787aefd"
 dependencies = [
  "anyhow",
  "clap",
