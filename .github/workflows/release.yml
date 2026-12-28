@@ -43,9 +43,17 @@ jobs:
       - name: Install musl cross toolchain
         if: runner.os == 'Linux'
         run: |
-          curl -fsSL --retry 3 https://musl.cc/x86_64-linux-musl-cross.tgz -o "$RUNNER_TEMP/musl-cross.tgz"
-          tar -xzf "$RUNNER_TEMP/musl-cross.tgz" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/x86_64-linux-musl-cross/bin" >> "$GITHUB_PATH"
+          toolchain="x86_64-unknown-linux-musl"
+          release="20261001"
+          base_url="https://github.com/cross-tools/musl-cross/releases/download/${release}"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+            "${base_url}/${toolchain}.tar.xz" -o "$RUNNER_TEMP/${toolchain}.tar.xz"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 30 \
+            "${base_url}/${toolchain}.tar.xz.sha256" -o "$RUNNER_TEMP/${toolchain}.tar.xz.sha256"
+          echo "$(cat "$RUNNER_TEMP/${toolchain}.tar.xz.sha256")  $RUNNER_TEMP/${toolchain}.tar.xz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/x-tools"
+          tar -xJf "$RUNNER_TEMP/${toolchain}.tar.xz" -C "$RUNNER_TEMP/x-tools"
+          echo "$RUNNER_TEMP/x-tools/${toolchain}/bin" >> "$GITHUB_PATH"
 
       - name: Build
         run: cargo build --release ${{ matrix.build_args }}
